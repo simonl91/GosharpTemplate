@@ -618,9 +618,9 @@ namespace GosharpTemplate
                             var rangeVariable = rangeAccessor.Invoke(data);
                             if (!IsCollection(rangeVariable))
                                 throw new ArgumentException(
-                                    $"{ident} needs to implement ICollection to be used in range expression");
+                                    $"{ident} needs to implement IEnumerable to be used in range expression");
                             var children = allChildren[rangeData.ChildrenIdx];
-                            foreach (var rangeObj in ((ICollection)rangeVariable).OfType<object>().Reverse())
+                            foreach (var rangeObj in ((IEnumerable)rangeVariable).OfType<object>().Reverse())
                             {
                                 for (var i = children.Count - 1; i >= 0; i--)
                                 {
@@ -675,7 +675,7 @@ namespace GosharpTemplate
         }
 
         static bool IsCollection(object o) =>
-            o.GetType().GetInterfaces().Any(i => i.Name == "ICollection");
+            o.GetType().GetInterfaces().Any(i => i.Name == "IEnumerable");
 
         /// <summary>
         /// Compile a lambda function to access a member of a object.
