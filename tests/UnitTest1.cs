@@ -62,21 +62,21 @@ Josie"
     {
         var template = new Template();
         template.ParseFiles("../../../TestFiles/with.html");
-        var withTitle = template.ExecuteTemplate("with.html",
+        var withTitle = template.ExecuteTemplate("titles",
             new WithPageData
             {
                 Title = "Title",
                 OtherTitle = "OtherTitle"
             }
         );
-        var withOtherTitle = template.ExecuteTemplate("with.html",
+        var withOtherTitle = template.ExecuteTemplate("titles",
             new WithPageData
             {
                 Title = null,
                 OtherTitle = "OtherTitle"
             }
         );
-        var withoutTitle = template.ExecuteTemplate("with.html",
+        var withoutTitle = template.ExecuteTemplate("titles",
             new WithPageData
             {
                 Title = null
@@ -93,6 +93,9 @@ Josie"
               {{end}}");
         var passNullToWithDirectly =
             template2.ExecuteTemplate("test", null);
+
+        List<string> data = ["option1", "option2"];
+        var testWithAnonymousType = template.ExecuteTemplate("selectOptions", new { Items = data.Select((x, i)=> new { Id = i, Name = x }).ToList() });
 
 
         Assert.That(withTitle,

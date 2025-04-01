@@ -1,9 +1,25 @@
+{{define "titles" -}}
 {{with .Title -}}
-    <h1>{{.}}</h1>
+<h1>{{.}}</h1>
 {{- else -}}
-    {{with .OtherTitle -}}
-    <h1>{{.}}</h1>
-    {{ - else -}}
-    <h1>Nothing</h1>
-    {{- end}}
-{{- end}}
+{{- with .OtherTitle -}}
+<h1>{{.}}</h1>
+{{- else -}}
+<h1>Nothing</h1>
+{{- end -}}
+{{- end -}}
+{{end}}
+
+{{define "selectOptions"}}
+{{with .Text}}
+<option>{{.}}</option>
+{{else}}
+<option></option>
+{{end}}
+{{range .Items}}
+<option {{with .Id}} id="{{.}}" {{end}}
+        {{with .Value}} value="{{.}}" {{end}}>
+    {{.Name}}
+</option>
+{{end}}
+{{end}}
