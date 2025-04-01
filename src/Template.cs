@@ -1,5 +1,4 @@
 using System.IO;
-using System.Diagnostics;
 using System.Text;
 using System;
 
@@ -20,12 +19,14 @@ namespace GosharpTemplate
         private string[] fileNames;
         private string[] files;
         private Parser parser;
+        private StringBuilder sb;
 
         public Template()
         {
             parser = new Parser();
             fileNames = new string[0];
             files = new string[0];
+            sb = new StringBuilder();
         }
 
         /// <summary>
@@ -86,10 +87,10 @@ namespace GosharpTemplate
         {
             var childrenIdx = parser.FindTemplateChildrenIdx(name);
             var children = parser.allChildren[childrenIdx];
-            var sb = new StringBuilder(4000);
+            sb.Clear();
             foreach (var child in children)
             {
-                sb.Append(parser.Eval(child, data));
+                parser.Eval(child, data, sb);
             }
             return sb.ToString();
         }
@@ -113,14 +114,14 @@ namespace GosharpTemplate
         /// </returns>
         public (string, string) ExecuteTemplateErr(string name, object data)
         {
+            sb.Clear();
             try
             {
                 var childrenIdx = parser.FindTemplateChildrenIdx(name);
                 var children = parser.allChildren[childrenIdx];
-                var sb = new StringBuilder(4000);
                 foreach (var child in children)
                 {
-                    sb.Append(parser.Eval(child, data));
+                    parser.Eval(child, data, sb);
                 }
                 return (sb.ToString(), null);
             }

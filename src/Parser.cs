@@ -25,7 +25,9 @@ namespace GosharpTemplate
         internal List<BlockData> allBlocks;
         internal List<string> allHtml;
 
-        internal DataAccessors accessors;
+        // Builder types
+        internal Stack<(Node, object)> stack;
+        internal Dictionary<(Type, string), Func<object, object>> accessors;
 
         private List<Token> tokens;
         private int pos;
@@ -78,7 +80,8 @@ namespace GosharpTemplate
             allHtml = new List<string>();
             allRoots = new List<RootData>();
 
-            accessors = new DataAccessors();
+            stack = new Stack<(Node, object)>(100);
+            accessors = new Dictionary<(Type, string), Func<object, object>>(100);
 
             allIdents.Add(".");
         }
@@ -548,10 +551,9 @@ namespace GosharpTemplate
             return node;
         }
 
-        internal string Eval(Node rootNode, object rootData)
+        internal string Eval(Node rootNode, object rootData, StringBuilder sb)
         {
-            var sb = new StringBuilder(1024);
-            var stack = new Stack<(Node, object)>(1024);
+            stack.Clear();
             stack.Push((rootNode, rootData));
             while (stack.Count > 0)
             {
@@ -564,7 +566,8 @@ namespace GosharpTemplate
                         {
                             var ident = allIdents[node.DataIdx];
                             var accessor = GetDataAccessorFunction(data, ident);
-                            sb.Append(accessor.Invoke(data)?.ToString() ?? "");
+                            var text = accessor.Invoke(data).ToString() ?? "";
+                            sb.Append(text);
                         }
                         break;
                     case NodeKind.Html:
@@ -713,7 +716,6 @@ namespace GosharpTemplate
             }
 
             current = Expression.Convert(current, typeof(object));
-
             return Expression.Lambda<Func<object, object>>(current, objParameterExpr).Compile();
         }
 
@@ -737,13 +739,13 @@ namespace GosharpTemplate
 
             // Check if accessor function exists
             var typ = data.GetType();
-            if (accessors.TryFind(typ, path, out Func<object, object> x)) 
+            if (accessors.TryGetValue((typ, path), out Func<object, object> x)) 
                 return x;
 
             // else create accessor function
             var accessor = CreateAccessorFunc(data, path);
             // and store it
-            accessors.Add(typ, path, accessor);
+            accessors.Add((typ, path), accessor);
             return accessor;
         }
 
@@ -1012,46 +1014,4 @@ namespace GosharpTemplate
         }
 
     }
-
-    /// <summary>
-    /// Store / Find Accessor functions used in the template
-    /// </summary>
-    internal class DataAccessors
-    {
-        private readonly List<Type> types;
-        private readonly List<string> paths;
-        private readonly List<Func<object, object>> accessors;
-
-        public DataAccessors()
-        {
-            types = new List<Type>();
-            paths = new List<string>();
-            accessors = new List<Func<object, object>>();
-        }
-
-        public void Add(Type type, string path, Func<object, object> accessor)
-        {
-            types.Add(type);
-            paths.Add(path);
-            accessors.Add(accessor);
-        }
-
-        public bool TryFind(Type type, string path, out Func<object, object> accessor)
-        {
-            accessor = null;
-            for (int i = 0; i < types.Count; i++)
-            {
-                if (types[i] == type)
-                {
-                    if (paths[i] == path)
-                    {
-                        accessor = accessors[i];
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-    }
-
 }
