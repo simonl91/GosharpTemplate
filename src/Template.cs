@@ -19,14 +19,12 @@ namespace GosharpTemplate
         private string[] fileNames;
         private string[] files;
         private Parser parser;
-        private StringBuilder sb;
 
         public Template()
         {
             parser = new Parser();
             fileNames = new string[0];
             files = new string[0];
-            sb = new StringBuilder();
         }
 
         /// <summary>
@@ -85,6 +83,7 @@ namespace GosharpTemplate
         /// <exception cref="Exception" />
         public string ExecuteTemplate(string name, object data)
         {
+            var sb = new StringBuilder();
             var childrenIdx = parser.FindTemplateChildrenIdx(name);
             var children = parser.allChildren[childrenIdx];
             sb.Clear();
@@ -114,6 +113,7 @@ namespace GosharpTemplate
         /// </returns>
         public (string, string) ExecuteTemplateErr(string name, object data)
         {
+            var sb = new StringBuilder();
             sb.Clear();
             try
             {
