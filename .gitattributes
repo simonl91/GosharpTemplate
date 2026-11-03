@@ -1,0 +1,4 @@
+# Store and check out text files as LF on every machine, regardless of
+# core.autocrlf. Tests compare template file output to strings in
+# UnitTest1.cs, so both must use the same line endings.
+* text=auto eol=lf
