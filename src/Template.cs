@@ -85,12 +85,7 @@ namespace GosharpTemplate
         {
             var sb = new StringBuilder();
             var childrenIdx = parser.FindTemplateChildrenIdx(name);
-            var children = parser.allChildren[childrenIdx];
-            sb.Clear();
-            foreach (var child in children)
-            {
-                parser.Eval(child, data, sb);
-            }
+            parser.Eval(parser.allChildren[childrenIdx], data, sb);
             return sb.ToString();
         }
 
@@ -114,15 +109,10 @@ namespace GosharpTemplate
         public (string, string) ExecuteTemplateErr(string name, object data)
         {
             var sb = new StringBuilder();
-            sb.Clear();
             try
             {
                 var childrenIdx = parser.FindTemplateChildrenIdx(name);
-                var children = parser.allChildren[childrenIdx];
-                foreach (var child in children)
-                {
-                    parser.Eval(child, data, sb);
-                }
+                parser.Eval(parser.allChildren[childrenIdx], data, sb);
                 return (sb.ToString(), null);
             }
             catch (Exception e)

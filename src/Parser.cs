@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Linq;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 
 namespace GosharpTemplate
@@ -25,9 +26,8 @@ namespace GosharpTemplate
         internal List<BlockData> allBlocks;
         internal List<string> allHtml;
 
-        // Builder types
-        internal Stack<(Node, object)> stack;
-        internal Dictionary<(Type, string), Func<object, object>> accessors;
+        // Shared by concurrent Eval calls
+        internal ConcurrentDictionary<(Type, string), Func<object, object>> accessors;
 
         private List<Token> tokens;
         private int pos;
@@ -48,7 +48,8 @@ namespace GosharpTemplate
             lexer = lex;
             tokens.AddRange(lex.Lex());
 
-            var lexingErrors = tokens.Where(x => x.Kind == TokenKind.Error).ToList();
+            // Only this parse's tokens: earlier ones belong to another lexer
+            var lexingErrors = tokens.Skip(pos).Where(x => x.Kind == TokenKind.Error).ToList();
             if (lexingErrors.Count > 0)
             {
                 var errorBuilder = new StringBuilder();
@@ -80,8 +81,7 @@ namespace GosharpTemplate
             allHtml = new List<string>();
             allRoots = new List<RootData>();
 
-            stack = new Stack<(Node, object)>(100);
-            accessors = new Dictionary<(Type, string), Func<object, object>>(100);
+            accessors = new ConcurrentDictionary<(Type, string), Func<object, object>>();
 
             allIdents.Add(".");
         }
@@ -116,6 +116,8 @@ namespace GosharpTemplate
                 _ => -1
             };
             Debug.Assert(childrenIdx >= 0, ErrorMessage($"{rootNode.Kind}, cant have children"));
+            var isRoot = rootNode.Kind == NodeKind.Root;
+            var canElse = rootNode.Kind == NodeKind.If || rootNode.Kind == NodeKind.With;
 
             for (int i = 0; i < tokens.Count; i++)
             {
@@ -128,15 +130,28 @@ namespace GosharpTemplate
                         break;
                     case TokenKind.OpenBraceDouble:
                         var node = ParseExpression();
-                        if (node.Kind == NodeKind.End) return;
+                        if (node.Kind == NodeKind.End)
+                        {
+                            if (isRoot)
+                                throw new Exception(ErrorMessageAt(node.TokenIdx, "unexpected {{end}}"));
+                            return;
+                        }
                         if (node.Kind == NodeKind.Else)
                         {
+                            // Else switches If/With to its false children, once
+                            if (!canElse)
+                                throw new Exception(ErrorMessageAt(node.TokenIdx,
+                                    $"unexpected {{{{else}}}} in {rootNode.Kind}"));
+                            canElse = false;
                             childrenIdx++;
                             break;
                         }
                         allChildren[childrenIdx].Add(node);
                         break;
                     case TokenKind.Eof:
+                        if (!isRoot)
+                            throw new Exception(ErrorMessageAt(rootNode.TokenIdx,
+                                $"missing {{{{end}}}} for {rootNode.Kind}"));
                         return;
                     default:
                         throw new Exception(
@@ -220,7 +235,8 @@ namespace GosharpTemplate
             var start = pos;
             Expect(TokenKind.KeywordTemplate);
             var stringToken = expectToken(TokenKind.String);
-            var identIdx = 0;
+            // -1: no pipeline, the template gets null
+            var identIdx = -1;
             if (Nth(0) == TokenKind.Dot)
             {
                 identIdx = ParseIdent().DataIdx;
@@ -551,10 +567,14 @@ namespace GosharpTemplate
             return node;
         }
 
-        internal string Eval(Node rootNode, object rootData, StringBuilder sb)
+        internal void Eval(Nodes rootNodes, object rootData, StringBuilder sb)
         {
-            stack.Clear();
-            stack.Push((rootNode, rootData));
+            // Local per call so concurrent executions don't share traversal state
+            var stack = new Stack<(Node, object)>(100);
+            for (var i = rootNodes.Count - 1; i >= 0; i--)
+            {
+                stack.Push((rootNodes[i], rootData));
+            }
             while (stack.Count > 0)
             {
                 var (node, data) = stack.Pop();
@@ -566,7 +586,7 @@ namespace GosharpTemplate
                         {
                             var ident = allIdents[node.DataIdx];
                             var accessor = GetDataAccessorFunction(data, ident);
-                            var text = accessor.Invoke(data).ToString() ?? "";
+                            var text = accessor.Invoke(data)?.ToString() ?? "";
                             sb.Append(text);
                         }
                         break;
@@ -582,10 +602,7 @@ namespace GosharpTemplate
                             var ident = allIdents[ifData.IdentIdx];
                             var ifAccessor = GetDataAccessorFunction(data, ident);
                             var ifVariable = ifAccessor.Invoke(data);
-                            if (ifVariable.GetType() != typeof(bool))
-                                throw new ArgumentException(
-                                    $"expected boolean, got {ifVariable.GetType()}");
-                            var children = (bool)ifVariable ?
+                            var children = IsTrue(ifVariable) ?
                                 allChildren[ifData.ChildrenIdxTrue]
                                 : allChildren[ifData.ChildrenIdxFalse];
                             for (var i = children.Count - 1; i >= 0; i--)
@@ -603,7 +620,7 @@ namespace GosharpTemplate
                             hasData = TryGetDataAccessorFunction(data, ident, out Func<object,object> withAccessor);
                             if (hasData)
                                 withVariable = withAccessor.Invoke(data);
-                            hasData = withVariable != null;
+                            hasData = IsTrue(withVariable);
                             var children = hasData ?
                                 allChildren[withData.ChildrenIdxTrue]
                                 : allChildren[withData.ChildrenIdxFalse];
@@ -619,11 +636,14 @@ namespace GosharpTemplate
                             var ident = allIdents[rangeData.IdentIdx];
                             var rangeAccessor = GetDataAccessorFunction(data, ident);
                             var rangeVariable = rangeAccessor.Invoke(data);
-                            if (!IsCollection(rangeVariable))
+                            // null ranges over nothing
+                            if (rangeVariable == null) break;
+                            if (!(rangeVariable is IEnumerable rangeItems))
                                 throw new ArgumentException(
                                     $"{ident} needs to implement IEnumerable to be used in range expression");
                             var children = allChildren[rangeData.ChildrenIdx];
-                            foreach (var rangeObj in ((IEnumerable)rangeVariable).OfType<object>().Reverse())
+                            // Cast, not OfType: OfType would silently drop null items
+                            foreach (var rangeObj in rangeItems.Cast<object>().Reverse())
                             {
                                 for (var i = children.Count - 1; i >= 0; i--)
                                 {
@@ -648,9 +668,14 @@ namespace GosharpTemplate
                     case NodeKind.Template:
                         {
                             var templateData = allTemplateCalls[node.DataIdx];
-                            var ident = allIdents[templateData.IdentIdx];
-                            var dataAccessor = GetDataAccessorFunction(data, ident);
-                            var dataVariable = dataAccessor.Invoke(data);
+                            // Like Go, {{template "x"}} without a pipeline passes null
+                            object dataVariable = null;
+                            if (templateData.IdentIdx >= 0)
+                            {
+                                var ident = allIdents[templateData.IdentIdx];
+                                var dataAccessor = GetDataAccessorFunction(data, ident);
+                                dataVariable = dataAccessor.Invoke(data);
+                            }
                             var childrenIdx = FindTemplateChildrenIdx(templateData.Name);
                             var children = allChildren[childrenIdx];
                             for (var i = children.Count - 1; i >= 0; i--)
@@ -663,7 +688,6 @@ namespace GosharpTemplate
                         break;
                 }
             }
-            return sb.ToString();
         }
 
         internal int FindTemplateChildrenIdx(string name)
@@ -677,8 +701,40 @@ namespace GosharpTemplate
             throw new ArgumentException($"Template '{name}' was not found");
         }
 
-        static bool IsCollection(object o) =>
-            o.GetType().GetInterfaces().Any(i => i.Name == "IEnumerable");
+        /// <summary>
+        /// Go's truth rule for if/with: null, false, numeric zero, ""
+        /// and empty collections are false, everything else is true.
+        /// </summary>
+        internal static bool IsTrue(object value)
+        {
+            switch (value)
+            {
+                case bool b: return b;
+                case null: return false;
+                case string s: return s.Length > 0;
+                case int i: return i != 0;
+                case long l: return l != 0;
+                case double d: return d != 0;
+                case decimal m: return m != 0;
+                case float f: return f != 0;
+                case short sh: return sh != 0;
+                case byte by: return by != 0;
+                case uint ui: return ui != 0;
+                case ulong ul: return ul != 0;
+                case ushort us: return us != 0;
+                case sbyte sb: return sb != 0;
+                // Arrays, List<T>, Dictionary: Count without enumerating
+                case ICollection c: return c.Count > 0;
+                // HashSet<T>, LINQ queries: evaluates up to the first element
+                case IEnumerable e:
+                    {
+                        var it = e.GetEnumerator();
+                        try { return it.MoveNext(); }
+                        finally { (it as IDisposable)?.Dispose(); }
+                    }
+                default: return true;
+            }
+        }
 
         /// <summary>
         /// Compile a lambda function to access a member of a object.
@@ -704,7 +760,8 @@ namespace GosharpTemplate
                 {
                     var propertyNameStr  = propertyName.Substring(0, openBracket);
                     var indexString = propertyName.Substring(openBracket + 1, closingBracket - openBracket - 1);
-                    int.TryParse(indexString, out var index);
+                    if (!int.TryParse(indexString, out var index))
+                        throw new ArgumentException($"'{indexString}' is not a valid index in '{path}'");
                     current = Expression.PropertyOrField(current, propertyNameStr);
                     current = Expression.ArrayIndex(current, Expression.Constant(index));
                 }
@@ -736,6 +793,8 @@ namespace GosharpTemplate
             { 
                 return (x) => null;
             }
+            if (data is null)
+                throw new ArgumentException($"can't evaluate '{path}', data is null");
 
             // Check if accessor function exists
             var typ = data.GetType();
@@ -744,9 +803,8 @@ namespace GosharpTemplate
 
             // else create accessor function
             var accessor = CreateAccessorFunc(data, path);
-            // and store it
-            accessors.Add((typ, path), accessor);
-            return accessor;
+            // and store it; on a race the other thread's equivalent func wins
+            return accessors.GetOrAdd((typ, path), accessor);
         }
 
         // Big ugly print method for debugging
@@ -764,7 +822,7 @@ namespace GosharpTemplate
                         sb.AppendLine("\tRoot");
                         sb.Append(new string('\t', level));
                         sb.AppendLine("\tChildren [");
-                        foreach (var child in allChildren[node.DataIdx])
+                        foreach (var child in allChildren[allRoots[node.DataIdx].ChildrenIdx])
                         {
                             sb.AppendLine(PrintNode(child, level + 2));
                         }
@@ -847,7 +905,14 @@ namespace GosharpTemplate
                         sb.AppendLine($"\tName\t{templateData.Name}");
                         sb.Append(new string('\t', level));
                         sb.Append($"\tDataIdent\t");
-                        sb.AppendJoin("", allIdents[templateData.IdentIdx]);
+                        if (templateData.IdentIdx > -1)
+                        {
+                            sb.AppendJoin("", allIdents[templateData.IdentIdx]);
+                        }
+                        else
+                        {
+                            sb.Append("null");
+                        }
                         sb.AppendLine();
                     }
                     break;

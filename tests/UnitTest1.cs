@@ -230,6 +230,131 @@ Josie"
     }
 
     [Test]
+    public void TestPlainHtmlAndEmpty()
+    {
+        var template = new Template();
+        template.Parse("plain", "just html, no actions");
+        template.Parse("empty", "");
+        Assert.That(template.ExecuteTemplate("plain", null!), Is.EqualTo("just html, no actions"));
+        Assert.That(template.ExecuteTemplate("empty", null!), Is.EqualTo(""));
+    }
+
+    [TestCase("abc {{ ")]
+    [TestCase("abc {{ .Foo")]
+    [TestCase("{{template \"abc")]
+    public void TestUnterminatedActionAtEof(string text)
+    {
+        var template = new Template();
+        Assert.Throws<ArgumentException>(() => template.Parse("root", text));
+    }
+
+    [TestCase("{{range .}}a{{else}}b{{end}}")]
+    [TestCase("{{if .}}a{{else}}b{{else}}c{{end}}")]
+    [TestCase("a{{end}}b")]
+    [TestCase("{{if .X}}a")]
+    public void TestMisplacedElseAndEnd(string text)
+    {
+        var template = new Template();
+        Assert.That(() => template.Parse("root", text), Throws.TypeOf<Exception>());
+    }
+
+    [Test]
+    public void TestNullValues()
+    {
+        var template = new Template();
+        template.Parse("expr", "[{{.Name}}]");
+        template.Parse("if", "{{if .B}}y{{else}}n{{end}}");
+        template.Parse("range", "{{range .}}[{{.}}]{{end}}");
+        Assert.That(template.ExecuteTemplate("expr", new { Name = (string?)null }), Is.EqualTo("[]"));
+        Assert.That(template.ExecuteTemplate("if", new { B = (bool?)null }), Is.EqualTo("n"));
+        Assert.That(template.ExecuteTemplate("range", new[] { "a", null, "b" }), Is.EqualTo("[a][][b]"));
+        Assert.That(template.ExecuteTemplate("range", null!), Is.EqualTo(""));
+    }
+
+    [Test]
+    public void TestInvalidArrayIndex()
+    {
+        var template = new Template();
+        template.Parse("root", "{{.Items[x]}}");
+        Assert.Throws<ArgumentException>(() =>
+            template.ExecuteTemplate("root", new { Items = new[] { "first", "second" } }));
+    }
+
+    [Test]
+    public void TestParseAfterFailedParse()
+    {
+        var template = new Template();
+        Assert.Throws<ArgumentException>(() => template.Parse("bad", "{{\"abc"));
+        template.Parse("good", "hi");
+        Assert.That(template.ExecuteTemplate("good", null!), Is.EqualTo("hi"));
+    }
+
+    [Test]
+    public void TestCommentStartingWithSlash()
+    {
+        var template = new Template();
+        template.Parse("root", "a{{/*/ x */}}b");
+        Assert.That(template.ExecuteTemplate("root", null!), Is.EqualTo("ab"));
+    }
+
+    // Go's definition of empty: null, false, 0, "" and empty collections are false
+    private static readonly object?[][] truthinessCases =
+    [
+        [null, false],
+        [false, false], [true, true],
+        [0, false], [1, true], [-1, true],
+        [0L, false], [0u, false], [(byte)0, false], [0.0, false], [0.5, true], [0m, false],
+        ["", false], ["a", true],
+        [new int[0], false], [new[] { 1 }, true],
+        [new List<string>(), false], [new List<string> { "a" }, true],
+        [new HashSet<int>(), false], [new HashSet<int> { 1 }, true],
+        [Enumerable.Range(0, 3).Where(x => x > 5), false], [Enumerable.Range(0, 3).Where(x => x > 1), true],
+        [new object(), true],
+    ];
+
+    [TestCaseSource(nameof(truthinessCases))]
+    public void TestIfAndWithTruthiness(object? value, bool expected)
+    {
+        var template = new Template();
+        template.Parse("if", "{{if .Value}}true{{else}}false{{end}}");
+        template.Parse("with", "{{with .Value}}true{{else}}false{{end}}");
+        var data = new { Value = value };
+        var want = expected ? "true" : "false";
+        Assert.That(template.ExecuteTemplate("if", data), Is.EqualTo(want));
+        Assert.That(template.ExecuteTemplate("with", data), Is.EqualTo(want));
+    }
+
+    [Test]
+    public void TestTemplateCallWithoutDataPassesNull()
+    {
+        var template = new Template();
+        template.Parse("root",
+            @"{{define ""t""}}{{with .}}[{{.}}]{{else}}none{{end}}{{end}}{{template ""t""}} {{template ""t"" .}}");
+        Assert.That(template.ExecuteTemplate("root", "x"), Is.EqualTo("none [x]"));
+    }
+
+    [Test]
+    public void TestFieldAccessOnNullData()
+    {
+        var template = new Template();
+        template.Parse("root", @"{{define ""t""}}{{.Name}}{{end}}{{template ""t""}}");
+        Assert.That(() => template.ExecuteTemplate("root", new { Name = "x" }),
+            Throws.ArgumentException.With.Message.Contains(".Name"));
+    }
+
+    [Test]
+    public void TestConcurrentExecute()
+    {
+        var template = new Template();
+        template.Parse("root", "{{range .}}{{.Number}},{{end}}");
+        var data = Enumerable.Range(0, 200).Select(i => new { Number = i }).ToArray();
+        var expected = string.Concat(data.Select(x => $"{x.Number},"));
+        var results = new string[2000];
+        Parallel.For(0, results.Length, i => results[i] = template.ExecuteTemplate("root", data));
+        Assert.That(results, Is.All.EqualTo(expected));
+    }
+
+    [Test]
     public void TestTodoAppHtml()
     {
         var template = new Template();

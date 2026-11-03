@@ -12,15 +12,18 @@ I do NOT think views/templates should be full of logic. Keep It Simple.
 - define
 - block
 - template
+    - ```{{template "name" .}}``` passes data, ```{{template "name"}}``` passes null (like Go)
 - pipelines
     - Only data member access ex: 
       ```.Title```. or ```.Address.Street```
     - No function or method calls
 - with
+    - Like if, the else branch runs for empty values (see below)
 - range
     - continue and break is NOT implemented yet
 - Simple if statements 
-    - Only supports a boolean variable as condition so far
+    - Condition is a single data member, false if empty like in Go:
+      null, false, 0, "" or an empty collection
     - {{else if}} is currently not supported, use nested ifs if needed
 
 ## Injection

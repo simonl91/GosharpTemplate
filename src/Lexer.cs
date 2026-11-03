@@ -33,7 +33,7 @@ namespace GosharpTemplate
             tokens.Clear();
 
             // consume everything as html until end or '{{'
-            for (int i = 0; i < text.Length; i++)
+            while (true)
             {
                 if (IsAtEnd())
                 {
@@ -65,7 +65,6 @@ namespace GosharpTemplate
                 var c = Advance();
                 if (c == '\n') newlineIndicies.Add(current - 1);
             }
-            throw new ApplicationException("should be unreachable");
         }
 
         internal void PrintToken(Token token)
@@ -92,7 +91,11 @@ namespace GosharpTemplate
             {
                 SkipWhitespace();
                 start = current;
-                if (IsAtEnd()) return;
+                if (IsAtEnd())
+                {
+                    tokens.Add(ErrorToken("Unterminated '{{ }}'"));
+                    return;
+                }
 
                 if (IsAtClosingBraceDouble())
                 {
@@ -241,6 +244,8 @@ namespace GosharpTemplate
 
         private Token CreateComment()
         {
+            // Skip the opening '*' so "/*/" is not read as "/*" + "*/"
+            Advance();
             while (!IsAtStopComment() && !IsAtEnd())
             {
                 if (Peek() == '\n')
@@ -347,13 +352,13 @@ namespace GosharpTemplate
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private char Peek()
         {
-            return text[current];
+            return IsAtEnd() ? '\0' : text[current];
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private char Nth(int n)
         {
-            return n < text.Length ?
+            return current + n < text.Length ?
                 text[current + n]
                 : text[text.Length - 1];
         }
