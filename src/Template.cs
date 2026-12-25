@@ -21,6 +21,9 @@ namespace GosharpTemplate
     {
         private readonly Parser parser;
 
+        /// <summary>
+        /// Creates a new <see cref="Template"/> instance with default options.
+        /// </summary>
         public Template() : this(null)
         {
         }
@@ -29,13 +32,13 @@ namespace GosharpTemplate
         /// Creates a new <see cref="Template"/> instance with the specified <paramref name="options"/>.
         /// </summary>
         /// <param name="options">Optional configuration for escaping, formatting, and depth limits.</param>
-        public Template(TemplateOptions options)
+        public Template(TemplateOptions? options)
         {
             var autoEscapeHtml = false;
             var maxParseDepth = TemplateOptions.DefaultMaxParseDepth;
             var maxExecutionDepth = TemplateOptions.DefaultMaxExecutionDepth;
             IFormatProvider formatProvider = CultureInfo.InvariantCulture;
-            System.Collections.Generic.Dictionary<string, Func<object[], object>> funcs = null;
+            System.Collections.Generic.Dictionary<string, Func<object?[], object?>>? funcs = null;
 
             if (options != null)
             {
@@ -58,7 +61,7 @@ namespace GosharpTemplate
         /// Creates a new <see cref="Template"/> with HTML auto-escaping enabled.
         /// Values wrapped in <see cref="RawHtml"/> bypass escaping.
         /// </summary>
-        public static Template CreateHtml(TemplateOptions options = null)
+        public static Template CreateHtml(TemplateOptions? options = null)
         {
             var effective = options == null
                 ? new TemplateOptions { AutoEscapeHtml = true }
@@ -75,6 +78,8 @@ namespace GosharpTemplate
 
         /// <summary>
         /// Parse the content of one or multiple template files atomically.
+        /// Each file is registered under its filename (<see cref="Path.GetFileName(string)"/>);
+        /// use <see cref="ParseFile(string, string)"/> when loading same-named files from different directories.
         /// <example>
         /// <code>
         /// var template = new Template();
@@ -104,6 +109,24 @@ namespace GosharpTemplate
         }
 
         /// <summary>
+        /// Parse a single template file and register its root template under an explicit <paramref name="name"/>,
+        /// avoiding filename collisions across directories.
+        /// </summary>
+        /// <param name="name">Template name under which the file's root template is registered.</param>
+        /// <param name="filePath">Path to the template file on disk.</param>
+        public void ParseFile(string name, string filePath)
+        {
+            ValidateTemplateName(name);
+            if (string.IsNullOrWhiteSpace(filePath))
+                throw new ArgumentException("File path cannot be null or whitespace.", nameof(filePath));
+            if (!File.Exists(filePath))
+                throw new FileNotFoundException($"Template file '{filePath}' does not exist.", filePath);
+
+            var text = File.ReadAllText(filePath);
+            Parse(name, text);
+        }
+
+        /// <summary>
         /// Parse the content of the <paramref name="text"/> parameter.
         /// <example>
         /// <code>
@@ -124,7 +147,7 @@ namespace GosharpTemplate
             if (text == null)
                 throw new ArgumentNullException(nameof(text));
 
-            var lexer = new Lexer(ref text);
+            var lexer = new Lexer(text);
             parser.Parse(lexer, name);
         }
 
@@ -136,7 +159,7 @@ namespace GosharpTemplate
         /// <param name="data">Data model passed to the template (may be null).</param>
         /// <returns>String representation of the evaluated template.</returns>
         /// <exception cref="TemplateExecutionException" />
-        public string ExecuteTemplate(string name, object data)
+        public string ExecuteTemplate(string name, object? data)
         {
             var sb = new StringBuilder();
             ExecuteTemplate(name, data, sb);
@@ -147,7 +170,7 @@ namespace GosharpTemplate
         /// Evaluate the parsed template <paramref name="name"/> with <paramref name="data"/>,
         /// appending output directly to <paramref name="output"/>.
         /// </summary>
-        public void ExecuteTemplate(string name, object data, StringBuilder output)
+        public void ExecuteTemplate(string name, object? data, StringBuilder output)
         {
             ValidateTemplateName(name);
             if (output == null)
@@ -161,7 +184,7 @@ namespace GosharpTemplate
         /// Evaluate the parsed template <paramref name="name"/> with <paramref name="data"/>,
         /// streaming output directly to <paramref name="writer"/> without buffering the entire result in memory.
         /// </summary>
-        public void ExecuteTemplate(string name, object data, TextWriter writer)
+        public void ExecuteTemplate(string name, object? data, TextWriter writer)
         {
             ValidateTemplateName(name);
             if (writer == null)
@@ -186,7 +209,7 @@ namespace GosharpTemplate
         /// await context.WriteAsync(result);
         /// </code>
         /// </returns>
-        public (string Result, string Error) ExecuteTemplateErr(string name, object data)
+        public (string? Result, string? Error) ExecuteTemplateErr(string name, object? data)
         {
             try
             {

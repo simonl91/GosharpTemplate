@@ -28,16 +28,24 @@ public class Tests
             Is.EqualTo("Hello, John Johnson!"));
     }
 
+    private static string TestAsset(params string[] parts)
+    {
+        var all = new string[parts.Length + 1];
+        all[0] = TestContext.CurrentContext.TestDirectory;
+        Array.Copy(parts, 0, all, 1, parts.Length);
+        return Path.Combine(all);
+    }
+
     struct WithPageData
     {
-        public string Title;
-        public string OtherTitle;
+        public string? Title;
+        public string? OtherTitle;
     }
     [Test]
     public void Example2Test()
     {
         var template = new Template();
-        template.ParseFiles("../../../TestFiles/TextFile1.txt");
+        template.ParseFiles(TestAsset("TestFiles", "TextFile1.txt"));
         var result = template.ExecuteTemplate("TextFile1.txt",
             new 
             {
@@ -61,7 +69,7 @@ Josie"
     public void WithTest()
     {
         var template = new Template();
-        template.ParseFiles("../../../TestFiles/with.html");
+        template.ParseFiles(TestAsset("TestFiles", "with.html"));
         var withTitle = template.ExecuteTemplate("titles",
             new WithPageData
             {
@@ -106,6 +114,10 @@ Josie"
             Is.EqualTo("<h1>Nothing</h1>"));
         Assert.That(passNullToWithDirectly,
             Is.EqualTo(""));
+        Assert.That(testWithAnonymousType, Does.Contain("<option></option>"));
+        Assert.That(testWithAnonymousType, Does.Contain("option1"));
+        Assert.That(testWithAnonymousType, Does.Contain("id=\"1\""));
+        Assert.That(testWithAnonymousType, Does.Contain("option2"));
     }
 
     [Test]
@@ -248,7 +260,7 @@ Josie"
         Assert.Throws<TemplateParseException>(() => template.Parse("root", text));
     }
 
-    [TestCase("{{range .}}a{{else}}b{{end}}")]
+    [TestCase("{{define \"x\"}}a{{else}}b{{end}}")]
     [TestCase("{{if .}}a{{else}}b{{else}}c{{end}}")]
     [TestCase("a{{end}}b")]
     [TestCase("{{if .X}}a")]
@@ -356,7 +368,7 @@ Josie"
     public void TestTodoAppHtml()
     {
         var template = new Template();
-        template.ParseFiles("../../../TestTodoApp/index.html", "../../../TestTodoApp/todo.html");
+        template.ParseFiles(TestAsset("TestTodoApp", "index.html"), TestAsset("TestTodoApp", "todo.html"));
 
         var data = new
         {

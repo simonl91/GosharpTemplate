@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <PackageReference Include="coverlet.collector" Version="6.0.0" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.8.0" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.8.0" />
     <PackageReference Include="NUnit" Version="3.14.0" />
     <PackageReference Include="NUnit.Analyzers" Version="3.9.0" />
@@ -19,6 +20,22 @@
 
   <ItemGroup>
     <ProjectReference Include="..\src\GosharpTemplate.csproj" />
+    <ProjectReference Include="..\generators\GosharpTemplate.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="true" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AdditionalFiles Include="..\perf\List.html" Link="Templates\List.html" />
+    <AdditionalFiles Include="TestFiles\base.html" Link="Templates\base.html" />
+    <AdditionalFiles Include="TestFiles\content.html" Link="Templates\content.html" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="TestFiles\**\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="TestTodoApp\**\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 
   <ItemGroup>

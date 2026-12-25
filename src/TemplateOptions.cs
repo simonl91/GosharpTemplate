@@ -40,12 +40,12 @@ namespace GosharpTemplate
         /// Format provider used when converting <see cref="IFormattable"/> values (numbers, dates, etc.) to strings.
         /// Defaults to <see cref="CultureInfo.InvariantCulture"/> for locale-independent output.
         /// </summary>
-        public IFormatProvider FormatProvider { get; set; } = CultureInfo.InvariantCulture;
+        public IFormatProvider? FormatProvider { get; set; } = CultureInfo.InvariantCulture;
 
         /// <summary>
         /// Optional map of custom functions callable from templates (e.g. <c>{{upper .Name}}</c>).
         /// </summary>
-        public FuncMap Funcs { get; set; }
+        public FuncMap? Funcs { get; set; }
     }
 
     /// <summary>
@@ -62,21 +62,27 @@ namespace GosharpTemplate
         /// <summary>
         /// Creates a new <see cref="RawHtml"/> wrapper around a trusted HTML string.
         /// </summary>
-        public RawHtml(string value)
+        public RawHtml(string? value)
         {
             Value = value ?? string.Empty;
         }
 
+        /// <inheritdoc />
         public override string ToString() => Value ?? string.Empty;
 
+        /// <inheritdoc />
         public bool Equals(RawHtml other) => string.Equals(Value ?? string.Empty, other.Value ?? string.Empty, StringComparison.Ordinal);
 
-        public override bool Equals(object obj) => obj is RawHtml other && Equals(other);
+        /// <inheritdoc />
+        public override bool Equals(object? obj) => obj is RawHtml other && Equals(other);
 
+        /// <inheritdoc />
         public override int GetHashCode() => (Value ?? string.Empty).GetHashCode();
 
+        /// <summary>Determines whether two <see cref="RawHtml"/> instances are equal.</summary>
         public static bool operator ==(RawHtml left, RawHtml right) => left.Equals(right);
 
+        /// <summary>Determines whether two <see cref="RawHtml"/> instances are not equal.</summary>
         public static bool operator !=(RawHtml left, RawHtml right) => !left.Equals(right);
     }
 }

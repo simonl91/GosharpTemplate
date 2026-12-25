@@ -10,9 +10,12 @@ namespace GosharpTemplate
         /// <summary>
         /// The name of the template where the error occurred, if known.
         /// </summary>
-        public string TemplateName { get; }
+        public string? TemplateName { get; }
 
-        public TemplateException(string message, string templateName = null, Exception innerException = null)
+        /// <summary>
+        /// Initializes a new instance of <see cref="TemplateException"/>.
+        /// </summary>
+        public TemplateException(string message, string? templateName = null, Exception? innerException = null)
             : base(message, innerException)
         {
             TemplateName = templateName;
@@ -34,12 +37,15 @@ namespace GosharpTemplate
         /// </summary>
         public int Column { get; }
 
+        /// <summary>
+        /// Initializes a new instance of <see cref="TemplateParseException"/>.
+        /// </summary>
         public TemplateParseException(
             string message,
-            string templateName = null,
+            string? templateName = null,
             int line = 0,
             int column = 0,
-            Exception innerException = null)
+            Exception? innerException = null)
             : base(message, templateName, innerException)
         {
             Line = line;
@@ -56,13 +62,16 @@ namespace GosharpTemplate
         /// <summary>
         /// The template expression or pipeline being evaluated when the error occurred, if applicable.
         /// </summary>
-        public string Expression { get; }
+        public string? Expression { get; }
 
+        /// <summary>
+        /// Initializes a new instance of <see cref="TemplateExecutionException"/>.
+        /// </summary>
         public TemplateExecutionException(
             string message,
-            string templateName = null,
-            string expression = null,
-            Exception innerException = null)
+            string? templateName = null,
+            string? expression = null,
+            Exception? innerException = null)
             : base(message, templateName, innerException)
         {
             Expression = expression;

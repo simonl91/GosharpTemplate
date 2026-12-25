@@ -14,111 +14,127 @@ namespace GosharpTemplate
 {
     using Nodes = List<Node>;
 
-    internal interface ITemplateOutput
-    {
-        void Write(string value);
-        void Write(ReadOnlySpan<char> value);
-    }
-
-    internal struct StringBuilderOutput : ITemplateOutput
-    {
-        private readonly StringBuilder sb;
-
-        public StringBuilderOutput(StringBuilder sb)
-        {
-            this.sb = sb;
-        }
-
-        public void Write(string value) => sb.Append(value);
-
-        public void Write(ReadOnlySpan<char> value) => sb.Append(value);
-    }
-
-    internal struct TextWriterOutput : ITemplateOutput
-    {
-        private readonly TextWriter writer;
-
-        public TextWriterOutput(TextWriter writer)
-        {
-            this.writer = writer;
-        }
-
-        public void Write(string value) => writer.Write(value);
-
-        public void Write(ReadOnlySpan<char> value) => writer.Write(value);
-    }
-
     internal class Parser
     {
         // Builder-side AST storage (mutated only under parseLock)
         private readonly object parseLock = new object();
-        private List<RootData> allRoots;
-        private List<IfData> allIfs;
-        private List<AccessPath> allIdents;
-        private List<DefineData> allDefines;
-        private List<Nodes> allChildren;
-        private List<TemplateData> allTemplateCalls;
-        private List<RangeData> allRanges;
-        private List<WithData> allWiths;
-        private List<BlockData> allBlocks;
-        private List<string> allHtml;
-        private List<FuncCallData> allFuncCalls;
-        private Dictionary<string, int> templateLookup;
+        private List<RootData> allRoots = null!;
+        private List<IfData> allIfs = null!;
+        private List<AccessPath> allIdents = null!;
+        private List<DefineData> allDefines = null!;
+        private List<Nodes> allChildren = null!;
+        private List<TemplateData> allTemplateCalls = null!;
+        private List<RangeData> allRanges = null!;
+        private List<WithData> allWiths = null!;
+        private List<BlockData> allBlocks = null!;
+        private List<string> allHtml = null!;
+        private List<FuncCallData> allFuncCalls = null!;
+        private Dictionary<string, int> templateLookup = null!;
 
         // Immutable published snapshot read lock-free by concurrent Execute calls
-        private volatile CompiledState compiledState;
+        private volatile CompiledState compiledState = null!;
 
         // Shared by concurrent Eval calls; null value caches a known-missing member/path
-        internal ConcurrentDictionary<(Type, string, bool), Func<object, object>> accessors;
+        internal ConcurrentDictionary<(Type, string, bool), Func<object?, object?>?> accessors = null!;
 
-        private static readonly Func<object, object> IdentityAccessor = x => x;
+        // Cached unboxed expression writers per output type, keyed by (dataType, rawPath)
+        private ConcurrentDictionary<(Type, string), ValueWriter<StringBuilderOutput>> sbValueWriters = null!;
+        private ConcurrentDictionary<(Type, string), ValueWriter<TextWriterOutput>> twValueWriters = null!;
+        private ConcurrentDictionary<(Type, string, Type), Delegate> otherValueWriters = null!;
+
+        internal delegate void ValueWriter<TOutput>(object data, ref TOutput output, IFormatProvider formatProvider, bool autoEscape)
+            where TOutput : struct, ITemplateOutput;
+
+        private static readonly Func<object?, object?> IdentityAccessor = x => x;
+
+        private static readonly MethodInfo WriteObjectValueMethod =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteObjectValue), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteStringMethod =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteString), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteRawHtmlMethod =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteRawHtml), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteBoolMethod =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteBool), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteCharMethod =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteChar), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteInt32Method =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteInt32), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteInt64Method =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteInt64), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteDoubleMethod =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteDouble), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteDecimalMethod =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteDecimal), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteSingleMethod =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteSingle), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteInt16Method =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteInt16), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteByteMethod =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteByte), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteUInt32Method =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteUInt32), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteUInt64Method =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteUInt64), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteUInt16Method =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteUInt16), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteSByteMethod =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteSByte), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteDateTimeMethod =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteDateTime), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteDateTimeOffsetMethod =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteDateTimeOffset), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteTimeSpanMethod =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteTimeSpan), BindingFlags.Static | BindingFlags.Public)!;
+        private static readonly MethodInfo WriteGuidMethod =
+            typeof(TemplateRuntime).GetMethod(nameof(TemplateRuntime.WriteGuid), BindingFlags.Static | BindingFlags.Public)!;
 
         private static readonly MethodInfo ResolveDynamicMethod =
-            typeof(Parser).GetMethod(nameof(ResolveDynamic), BindingFlags.Instance | BindingFlags.NonPublic);
+            typeof(Parser).GetMethod(nameof(ResolveDynamic), BindingFlags.Instance | BindingFlags.NonPublic)!;
 
         private static readonly MethodInfo TryGetDictValueMethod =
-            typeof(Parser).GetMethod(nameof(TryGetDictValue), BindingFlags.Static | BindingFlags.NonPublic);
+            typeof(Parser).GetMethod(nameof(TryGetDictValue), BindingFlags.Static | BindingFlags.NonPublic)!;
 
         private static readonly MethodInfo TryGetReadOnlyDictValueMethod =
-            typeof(Parser).GetMethod(nameof(TryGetReadOnlyDictValue), BindingFlags.Static | BindingFlags.NonPublic);
+            typeof(Parser).GetMethod(nameof(TryGetReadOnlyDictValue), BindingFlags.Static | BindingFlags.NonPublic)!;
 
         private static readonly MethodInfo TryGetNonGenericDictValueMethod =
-            typeof(Parser).GetMethod(nameof(TryGetNonGenericDictValue), BindingFlags.Static | BindingFlags.NonPublic);
+            typeof(Parser).GetMethod(nameof(TryGetNonGenericDictValue), BindingFlags.Static | BindingFlags.NonPublic)!;
 
         private static readonly MethodInfo GetArrayElementMethod =
-            typeof(Parser).GetMethod(nameof(GetArrayElement), BindingFlags.Static | BindingFlags.NonPublic);
+            typeof(Parser).GetMethod(nameof(GetArrayElement), BindingFlags.Static | BindingFlags.NonPublic)!;
 
         private static readonly MethodInfo GetReadOnlyListElementMethod =
-            typeof(Parser).GetMethod(nameof(GetReadOnlyListElement), BindingFlags.Static | BindingFlags.NonPublic);
+            typeof(Parser).GetMethod(nameof(GetReadOnlyListElement), BindingFlags.Static | BindingFlags.NonPublic)!;
 
         private static readonly MethodInfo GetListElementMethod =
-            typeof(Parser).GetMethod(nameof(GetListElement), BindingFlags.Static | BindingFlags.NonPublic);
+            typeof(Parser).GetMethod(nameof(GetListElement), BindingFlags.Static | BindingFlags.NonPublic)!;
 
         private static readonly MethodInfo GetNonGenericListElementMethod =
-            typeof(Parser).GetMethod(nameof(GetNonGenericListElement), BindingFlags.Static | BindingFlags.NonPublic);
+            typeof(Parser).GetMethod(nameof(GetNonGenericListElement), BindingFlags.Static | BindingFlags.NonPublic)!;
 
         private static readonly MethodInfo ThrowIndexOutOfRangeMethod =
-            typeof(Parser).GetMethod(nameof(ThrowIndexOutOfRange), BindingFlags.Static | BindingFlags.NonPublic);
+            typeof(Parser).GetMethod(nameof(ThrowIndexOutOfRange), BindingFlags.Static | BindingFlags.NonPublic)!;
 
         private readonly bool autoEscapeHtml;
         private readonly int maxParseDepth;
         private readonly int maxExecutionDepth;
         private readonly IFormatProvider formatProvider;
-        private readonly Dictionary<string, Func<object[], object>> funcs;
+        private readonly Dictionary<string, Func<object?[], object?>>? funcs;
 
         // Transient per-parse state (used only under parseLock)
-        private List<Token> tokens;
+        private List<Token>? tokens;
         private int pos;
-        private Lexer lexer;
+        private Lexer? lexer;
         private int parseDepth;
-        private string rootName;
+        private int rangeDepth;
+        private string rootName = string.Empty;
 
         public Parser(
             bool autoEscapeHtml = false,
             int maxParseDepth = TemplateOptions.DefaultMaxParseDepth,
             int maxExecutionDepth = TemplateOptions.DefaultMaxExecutionDepth,
-            IFormatProvider formatProvider = null,
-            Dictionary<string, Func<object[], object>> funcs = null)
+            IFormatProvider? formatProvider = null,
+            Dictionary<string, Func<object?[], object?>>? funcs = null)
         {
             this.autoEscapeHtml = autoEscapeHtml;
             this.maxParseDepth = maxParseDepth;
@@ -132,6 +148,7 @@ namespace GosharpTemplate
         {
             pos = 0;
             parseDepth = 0;
+            rangeDepth = 0;
             tokens = null;
             allIfs = new List<IfData>();
             allIdents = new List<AccessPath>();
@@ -146,7 +163,10 @@ namespace GosharpTemplate
             allRoots = new List<RootData>();
             templateLookup = new Dictionary<string, int>(StringComparer.Ordinal);
 
-            accessors = new ConcurrentDictionary<(Type, string, bool), Func<object, object>>();
+            accessors = new ConcurrentDictionary<(Type, string, bool), Func<object?, object?>?>();
+            sbValueWriters = new ConcurrentDictionary<(Type, string), ValueWriter<StringBuilderOutput>>();
+            twValueWriters = new ConcurrentDictionary<(Type, string), ValueWriter<TextWriterOutput>>();
+            otherValueWriters = new ConcurrentDictionary<(Type, string, Type), Delegate>();
 
             allIdents.Add(AccessPath.Root);
             PublishCompiledState();
@@ -241,7 +261,7 @@ namespace GosharpTemplate
                 {
                     for (var i = 0; i < fileContents.Length; i++)
                     {
-                        var lex = new Lexer(ref fileContents[i]);
+                        var lex = new Lexer(fileContents[i]);
                         ParseCore(lex, fileNames[i]);
                     }
                     PublishCompiledState();
@@ -259,6 +279,7 @@ namespace GosharpTemplate
             rootName = name;
             pos = 0;
             parseDepth = 0;
+            rangeDepth = 0;
             lexer = lex;
             tokens = lex.Lex();
 
@@ -289,6 +310,7 @@ namespace GosharpTemplate
                 lexer = null;
                 pos = 0;
                 parseDepth = 0;
+                rangeDepth = 0;
             }
         }
 
@@ -327,6 +349,12 @@ namespace GosharpTemplate
                         $"maximum nesting depth ({maxParseDepth}) exceeded");
             }
 
+            var savedRangeDepth = rangeDepth;
+            if (rootNode.Kind == NodeKind.Range)
+                rangeDepth++;
+            else if (rootNode.Kind == NodeKind.Define || rootNode.Kind == NodeKind.Block)
+                rangeDepth = 0;
+
             try
             {
                 var childrenIdx = rootNode.Kind switch
@@ -340,9 +368,9 @@ namespace GosharpTemplate
                     _ => -1
                 };
                 Debug.Assert(childrenIdx >= 0, $"{rootNode.Kind} cannot have children");
-                var canElse = rootNode.Kind == NodeKind.If || rootNode.Kind == NodeKind.With;
+                var canElse = rootNode.Kind == NodeKind.If || rootNode.Kind == NodeKind.With || rootNode.Kind == NodeKind.Range;
 
-                for (int i = 0; i < tokens.Count; i++)
+                for (int i = 0; i < tokens!.Count; i++)
                 {
                     switch (Nth(0))
                     {
@@ -360,15 +388,40 @@ namespace GosharpTemplate
                             }
                             if (node.Kind == NodeKind.Else)
                             {
-                                // Else switches If/With to its false children, once
+                                // Else switches If/With/Range to its false/empty children, once
                                 if (!canElse)
                                     throw ParseErrorAt(node.TokenIdx,
                                         $"unexpected {{{{else}}}} in {rootNode.Kind}");
                                 canElse = false;
+                                if (rootNode.Kind == NodeKind.Range)
+                                    rangeDepth = savedRangeDepth;
                                 childrenIdx++;
                                 break;
                             }
-                            allChildren[childrenIdx].Add(node);
+                            if (node.Kind == NodeKind.ElseIf)
+                            {
+                                if (rootNode.Kind != NodeKind.If || !canElse)
+                                    throw ParseErrorAt(node.TokenIdx,
+                                        $"unexpected {{{{else if}}}} in {rootNode.Kind}");
+                                canElse = false;
+                                childrenIdx++;
+                                allChildren[childrenIdx].Add(ParseIf());
+                                return;
+                            }
+                            if (node.Kind == NodeKind.ElseWith)
+                            {
+                                if (rootNode.Kind != NodeKind.With || !canElse)
+                                    throw ParseErrorAt(node.TokenIdx,
+                                        $"unexpected {{{{else with}}}} in {rootNode.Kind}");
+                                canElse = false;
+                                childrenIdx++;
+                                allChildren[childrenIdx].Add(ParseWith());
+                                return;
+                            }
+                            if (node.Kind != NodeKind.Define && node.Kind != NodeKind.Comment)
+                            {
+                                allChildren[childrenIdx].Add(node);
+                            }
                             break;
                         case TokenKind.Eof:
                             if (!isRoot)
@@ -382,6 +435,7 @@ namespace GosharpTemplate
             }
             finally
             {
+                rangeDepth = savedRangeDepth;
                 if (!isRoot)
                     parseDepth--;
             }
@@ -401,6 +455,10 @@ namespace GosharpTemplate
                     return ParseElse();
                 case TokenKind.KeywordRange:
                     return ParseRange();
+                case TokenKind.KeywordBreak:
+                    return ParseBreak();
+                case TokenKind.KeywordContinue:
+                    return ParseContinue();
                 case TokenKind.KeywordWith:
                     return ParseWith();
                 case TokenKind.KeywordIf:
@@ -441,8 +499,10 @@ namespace GosharpTemplate
         {
             var funcPos = pos;
             var nameToken = ExpectToken(TokenKind.Ident);
-            var funcName = lexer.GetText(nameToken);
-            if (funcs == null || !funcs.ContainsKey(funcName))
+            var funcName = lexer!.GetText(nameToken);
+            var isUserFunc = funcs != null && funcs.ContainsKey(funcName);
+            var isBuiltin = TemplateRuntime.Builtins.ContainsKey(funcName);
+            if (!isUserFunc && !isBuiltin)
                 throw ParseErrorAt(funcPos, $"function '{funcName}' is not defined");
 
             var args = new List<FuncArg>();
@@ -551,7 +611,7 @@ namespace GosharpTemplate
             {
                 expr = ParseValueExpr();
             }
-            var node = CreateTemplateNode(lexer.GetTextFromStringToken(stringToken), start, expr);
+            var node = CreateTemplateNode(lexer!.GetTextFromStringToken(stringToken), start, expr);
             Eat(TokenKind.Dash);
             Expect(TokenKind.ClosingBraceDouble);
             return node;
@@ -567,7 +627,7 @@ namespace GosharpTemplate
             {
                 expr = ParseValueExpr();
             }
-            var node = CreateBlockNode(lexer.GetTextFromStringToken(stringToken), expr, start);
+            var node = CreateBlockNode(lexer!.GetTextFromStringToken(stringToken), expr, start);
             Eat(TokenKind.Dash);
             Expect(TokenKind.ClosingBraceDouble);
             ParseTemplate(node);
@@ -581,7 +641,7 @@ namespace GosharpTemplate
             var stringToken = ExpectToken(TokenKind.String);
             Eat(TokenKind.Dash);
             Expect(TokenKind.ClosingBraceDouble);
-            var node = CreateDefineNode(lexer.GetTextFromStringToken(stringToken), start);
+            var node = CreateDefineNode(lexer!.GetTextFromStringToken(stringToken), start);
             ParseTemplate(node);
             return node;
         }
@@ -599,6 +659,8 @@ namespace GosharpTemplate
                 case TokenKind.KeywordTemplate:
                 case TokenKind.KeywordEnd:
                 case TokenKind.KeywordRange:
+                case TokenKind.KeywordBreak:
+                case TokenKind.KeywordContinue:
                 case TokenKind.KeywordTrue:
                 case TokenKind.KeywordFalse:
                 case TokenKind.KeywordNull:
@@ -610,7 +672,7 @@ namespace GosharpTemplate
 
         private bool IsNextTokenAdjacent(int previousEnd)
         {
-            return pos < tokens.Count && tokens[pos].Start == previousEnd;
+            return pos < tokens!.Count && tokens[pos].Start == previousEnd;
         }
 
         private Node ParseIdent()
@@ -633,7 +695,7 @@ namespace GosharpTemplate
                         throw ParseErrorAt(indexPos, "expected non-negative integer index inside '[...]'");
                     }
                     var numToken = ExpectToken(TokenKind.Number);
-                    var indexText = lexer.GetText(numToken);
+                    var indexText = lexer!.GetText(numToken);
                     if (!int.TryParse(indexText, NumberStyles.None, CultureInfo.InvariantCulture, out var index))
                     {
                         throw ParseErrorAt(indexPos, $"'{indexText}' is not a valid index");
@@ -651,8 +713,8 @@ namespace GosharpTemplate
             }
             else if (IsFieldNameToken(Nth(0)) && IsNextTokenAdjacent(prevEnd))
             {
-                var fieldToken = tokens[pos];
-                var fieldName = lexer.GetText(fieldToken);
+                var fieldToken = tokens![pos];
+                var fieldName = lexer!.GetText(fieldToken);
                 Advance();
                 prevEnd = fieldToken.Start + fieldToken.Length;
                 segments.Add(PathSegment.ForMember(fieldName));
@@ -672,8 +734,8 @@ namespace GosharpTemplate
                 {
                     throw ParseError("expected identifier after '.'");
                 }
-                var fieldToken = tokens[pos];
-                var fieldName = lexer.GetText(fieldToken);
+                var fieldToken = tokens![pos];
+                var fieldName = lexer!.GetText(fieldToken);
                 Advance();
                 prevEnd = fieldToken.Start + fieldToken.Length;
                 segments.Add(PathSegment.ForMember(fieldName));
@@ -707,9 +769,35 @@ namespace GosharpTemplate
         {
             var curPos = pos;
             Expect(TokenKind.KeywordElse);
+            if (At(TokenKind.KeywordIf))
+                return CreateNodeAt(curPos, NodeKind.ElseIf);
+            if (At(TokenKind.KeywordWith))
+                return CreateNodeAt(curPos, NodeKind.ElseWith);
             Eat(TokenKind.Dash);
             Expect(TokenKind.ClosingBraceDouble);
             return CreateNodeAt(curPos, NodeKind.Else);
+        }
+
+        private Node ParseBreak()
+        {
+            var curPos = pos;
+            if (rangeDepth <= 0)
+                throw ParseErrorAt(curPos, "{{break}} is only valid inside {{range}}");
+            Expect(TokenKind.KeywordBreak);
+            Eat(TokenKind.Dash);
+            Expect(TokenKind.ClosingBraceDouble);
+            return CreateNodeAt(curPos, NodeKind.Break);
+        }
+
+        private Node ParseContinue()
+        {
+            var curPos = pos;
+            if (rangeDepth <= 0)
+                throw ParseErrorAt(curPos, "{{continue}} is only valid inside {{range}}");
+            Expect(TokenKind.KeywordContinue);
+            Eat(TokenKind.Dash);
+            Expect(TokenKind.ClosingBraceDouble);
+            return CreateNodeAt(curPos, NodeKind.Continue);
         }
 
         private void Advance()
@@ -720,12 +808,12 @@ namespace GosharpTemplate
 
         private bool Eof()
         {
-            return pos == tokens.Count;
+            return pos == tokens!.Count;
         }
 
         private TokenKind Nth(int lookahead)
         {
-            if (pos + lookahead >= tokens.Count) return TokenKind.Eof;
+            if (pos + lookahead >= tokens!.Count) return TokenKind.Eof;
             return tokens[pos + lookahead].Kind;
         }
 
@@ -757,19 +845,21 @@ namespace GosharpTemplate
         {
             if (Eat(kind))
             {
-                return tokens[pos - 1];
+                return tokens![pos - 1];
             }
             throw ParseError($"expected '{kind}' got '{Nth(0)}'");
         }
 
+        private static readonly char[] GoWhitespaceChars = { ' ', '\t', '\r', '\n' };
+
         private Node CreateHtmlNode()
         {
             var dataIdx = allHtml.Count;
-            var html = lexer.GetText(tokens[pos]);
+            var html = lexer!.GetText(tokens![pos]);
             if (0 <= (pos - 2) && tokens[pos - 2].Kind == TokenKind.Dash)
-                html = html.TrimStart();
+                html = html.TrimStart(GoWhitespaceChars);
             if (pos + 2 < tokens.Count && tokens[pos + 2].Kind == TokenKind.Dash)
-                html = html.TrimEnd();
+                html = html.TrimEnd(GoWhitespaceChars);
             allHtml.Add(html);
             return new Node
             {
@@ -897,12 +987,14 @@ namespace GosharpTemplate
         {
             var childrenIdx = allChildren.Count;
             allChildren.Add(new Nodes());
+            allChildren.Add(new Nodes());
 
             var dataIdx = allRanges.Count;
             var rangeData = new RangeData
             {
                 Expr = expr,
-                ChildrenIdx = childrenIdx
+                ChildrenIdx = childrenIdx,
+                ChildrenIdxElse = childrenIdx + 1
             };
             allRanges.Add(rangeData);
 
@@ -939,7 +1031,7 @@ namespace GosharpTemplate
             };
         }
 
-        internal void Execute<TOutput>(string name, object data, ref TOutput output)
+        internal void Execute<TOutput>(string name, object? data, ref TOutput output)
             where TOutput : struct, ITemplateOutput
         {
             var state = compiledState;
@@ -947,14 +1039,15 @@ namespace GosharpTemplate
             Eval(state, name, state.AllChildren[childrenIdx], data, ref output);
         }
 
-        private void Eval<TOutput>(CompiledState state, string entryTemplateName, Node[] rootNodes, object rootData, ref TOutput output)
+        private void Eval<TOutput>(CompiledState state, string entryTemplateName, Node[] rootNodes, object? rootData, ref TOutput output)
             where TOutput : struct, ITemplateOutput
         {
             // Local per call so concurrent executions share no traversal state
-            var stack = new Stack<(Node, object)>(64);
-            Stack<RangeState> rangeStack = null;
+            var stack = new Stack<(Node, object?)>(64);
+            Stack<RangeState>? rangeStack = null;
             var callDepth = 0;
             var currentTemplate = entryTemplateName;
+            var typedWriters = GetTypedWriterCache<TOutput>();
 
             for (var i = rootNodes.Length - 1; i >= 0; i--)
             {
@@ -970,11 +1063,11 @@ namespace GosharpTemplate
                     {
                         case NodeKind.Return:
                             callDepth--;
-                            currentTemplate = (string)data;
+                            currentTemplate = (string)data!;
                             continue;
                         case NodeKind.RangeNext:
                             {
-                                var rangeState = rangeStack.Peek();
+                                var rangeState = rangeStack!.Peek();
                                 if (rangeState.Enumerator.MoveNext())
                                 {
                                     var item = rangeState.Enumerator.Current;
@@ -992,20 +1085,48 @@ namespace GosharpTemplate
                                 }
                             }
                             continue;
+                        case NodeKind.Continue:
+                            {
+                                while (stack.Count > 0 && stack.Peek().Item1.Kind != NodeKind.RangeNext)
+                                {
+                                    stack.Pop();
+                                }
+                            }
+                            continue;
+                        case NodeKind.Break:
+                            {
+                                while (stack.Count > 0)
+                                {
+                                    var popped = stack.Pop();
+                                    if (popped.Item1.Kind == NodeKind.RangeNext)
+                                    {
+                                        var rs = rangeStack!.Pop();
+                                        (rs.Enumerator as IDisposable)?.Dispose();
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
                         case NodeKind.Comment:
                             continue;
                         case NodeKind.Expression:
                             {
                                 var ident = state.AllIdents[node.DataIdx];
-                                var accessor = GetDataAccessorFunction(data, ident, currentTemplate);
-                                var value = InvokeAccessor(accessor, data, currentTemplate, ident.RawPath);
-                                WriteValue(ref output, value);
+                                if (ident.IsRoot)
+                                {
+                                    TemplateRuntime.WriteObjectValue(ref output, data, formatProvider, autoEscapeHtml);
+                                }
+                                else
+                                {
+                                    var writer = GetValueWriter(typedWriters, data, ident, currentTemplate);
+                                    InvokeValueWriter(writer, data!, ref output, currentTemplate, ident.RawPath);
+                                }
                             }
                             break;
                         case NodeKind.FuncExpression:
                             {
                                 var value = EvaluateFuncCall(state, node.DataIdx, data, currentTemplate);
-                                WriteValue(ref output, value);
+                                TemplateRuntime.WriteObjectValue(ref output, value, formatProvider, autoEscapeHtml);
                             }
                             break;
                         case NodeKind.Html:
@@ -1029,7 +1150,7 @@ namespace GosharpTemplate
                         case NodeKind.With:
                             {
                                 var withData = state.AllWiths[node.DataIdx];
-                                object withVariable = null;
+                                object? withVariable = null;
                                 if (withData.Expr.IsFuncCall)
                                 {
                                     withVariable = EvaluateFuncCall(state, withData.Expr.Index, data, currentTemplate);
@@ -1039,7 +1160,7 @@ namespace GosharpTemplate
                                     var ident = state.AllIdents[withData.Expr.Index];
                                     if (TryGetDataAccessorFunction(data, ident, out var withAccessor))
                                     {
-                                        withVariable = InvokeAccessor(withAccessor, data, currentTemplate, ident.RawPath);
+                                        withVariable = InvokeAccessor(withAccessor!, data, currentTemplate, ident.RawPath);
                                     }
                                 }
                                 var hasData = IsTrue(withVariable);
@@ -1056,8 +1177,16 @@ namespace GosharpTemplate
                             {
                                 var rangeData = state.AllRanges[node.DataIdx];
                                 var rangeVariable = EvaluateExpr(state, rangeData.Expr, data, currentTemplate);
-                                // null ranges over nothing
-                                if (rangeVariable == null) break;
+                                // null ranges over nothing -> execute {{else}} branch if present
+                                if (rangeVariable == null)
+                                {
+                                    var elseChildren = state.AllChildren[rangeData.ChildrenIdxElse];
+                                    for (var i = elseChildren.Length - 1; i >= 0; i--)
+                                    {
+                                        stack.Push((elseChildren[i], data));
+                                    }
+                                    break;
+                                }
                                 if (!(rangeVariable is IEnumerable rangeItems))
                                 {
                                     var exprName = GetExprDisplayName(state, rangeData.Expr);
@@ -1095,6 +1224,11 @@ namespace GosharpTemplate
                                 else
                                 {
                                     (enumerator as IDisposable)?.Dispose();
+                                    var elseChildren = state.AllChildren[rangeData.ChildrenIdxElse];
+                                    for (var i = elseChildren.Length - 1; i >= 0; i--)
+                                    {
+                                        stack.Push((elseChildren[i], data));
+                                    }
                                 }
                             }
                             break;
@@ -1121,7 +1255,7 @@ namespace GosharpTemplate
                             {
                                 var templateData = state.AllTemplateCalls[node.DataIdx];
                                 // Like Go, {{template "x"}} without a pipeline passes null
-                                object dataVariable = null;
+                                object? dataVariable = null;
                                 if (templateData.Expr.HasValue)
                                 {
                                     dataVariable = EvaluateExpr(state, templateData.Expr, data, currentTemplate);
@@ -1158,31 +1292,7 @@ namespace GosharpTemplate
             }
         }
 
-        private void WriteValue<TOutput>(ref TOutput output, object value)
-            where TOutput : struct, ITemplateOutput
-        {
-            if (value == null) return;
-            if (value is RawHtml raw)
-            {
-                if (!string.IsNullOrEmpty(raw.Value))
-                    output.Write(raw.Value);
-            }
-            else
-            {
-                var text = value is IFormattable formattable
-                    ? formattable.ToString(null, formatProvider)
-                    : value.ToString();
-                if (!string.IsNullOrEmpty(text))
-                {
-                    if (autoEscapeHtml)
-                        AppendHtmlEncoded(ref output, text);
-                    else
-                        output.Write(text);
-                }
-            }
-        }
-
-        private object EvaluateExpr(CompiledState state, ExprRef expr, object data, string currentTemplate)
+        private object? EvaluateExpr(CompiledState state, ExprRef expr, object? data, string currentTemplate)
         {
             if (expr.IsFuncCall)
                 return EvaluateFuncCall(state, expr.Index, data, currentTemplate);
@@ -1199,19 +1309,22 @@ namespace GosharpTemplate
                 : state.AllIdents[expr.Index].RawPath;
         }
 
-        private object EvaluateFuncCall(CompiledState state, int funcCallIdx, object data, string currentTemplate)
+        private object? EvaluateFuncCall(CompiledState state, int funcCallIdx, object? data, string currentTemplate)
         {
             var call = state.AllFuncCalls[funcCallIdx];
-            var invoker = funcs[call.FuncName];
+            if (funcs == null || !funcs.TryGetValue(call.FuncName, out var invoker))
+            {
+                invoker = TemplateRuntime.Builtins[call.FuncName];
+            }
 
-            object[] evalArgs;
+            object?[] evalArgs;
             if (call.Args.Length == 0)
             {
-                evalArgs = Array.Empty<object>();
+                evalArgs = Array.Empty<object?>();
             }
             else
             {
-                evalArgs = new object[call.Args.Length];
+                evalArgs = new object?[call.Args.Length];
                 for (var i = 0; i < call.Args.Length; i++)
                 {
                     var arg = call.Args[i];
@@ -1250,7 +1363,7 @@ namespace GosharpTemplate
             }
         }
 
-        private static object InvokeAccessor(Func<object, object> accessor, object data, string templateName, string expression)
+        private static object? InvokeAccessor(Func<object?, object?> accessor, object? data, string templateName, string expression)
         {
             try
             {
@@ -1262,31 +1375,22 @@ namespace GosharpTemplate
             }
         }
 
-        private static void AppendHtmlEncoded<TOutput>(ref TOutput output, string text)
+        private void InvokeValueWriter<TOutput>(
+            ValueWriter<TOutput> writer,
+            object data,
+            ref TOutput output,
+            string templateName,
+            string expression)
             where TOutput : struct, ITemplateOutput
         {
-            var lastIndex = 0;
-            for (var i = 0; i < text.Length; i++)
+            try
             {
-                string encoded;
-                switch (text[i])
-                {
-                    case '&': encoded = "&amp;"; break;
-                    case '<': encoded = "&lt;"; break;
-                    case '>': encoded = "&gt;"; break;
-                    case '"': encoded = "&quot;"; break;
-                    case '\'': encoded = "&#39;"; break;
-                    default: continue;
-                }
-                if (i > lastIndex)
-                    output.Write(text.AsSpan(lastIndex, i - lastIndex));
-                output.Write(encoded);
-                lastIndex = i + 1;
+                writer.Invoke(data, ref output, formatProvider, autoEscapeHtml);
             }
-            if (lastIndex == 0)
-                output.Write(text);
-            else if (lastIndex < text.Length)
-                output.Write(text.AsSpan(lastIndex, text.Length - lastIndex));
+            catch (TemplateExecutionException ex) when (ex.TemplateName == null)
+            {
+                throw new TemplateExecutionException(ex.Message, templateName, ex.Expression ?? expression, ex.InnerException);
+            }
         }
 
         private static int FindTemplateChildrenIdx(CompiledState state, string name)
@@ -1296,67 +1400,33 @@ namespace GosharpTemplate
             throw new TemplateExecutionException($"Template '{name}' was not found.", templateName: name);
         }
 
-        /// <summary>
-        /// Go's truth rule for if/with: null, false, numeric zero, ""
-        /// and empty collections are false, everything else is true.
-        /// </summary>
-        internal static bool IsTrue(object value)
-        {
-            switch (value)
-            {
-                case bool b: return b;
-                case null: return false;
-                case string s: return s.Length > 0;
-                case RawHtml raw: return !string.IsNullOrEmpty(raw.Value);
-                case int i: return i != 0;
-                case long l: return l != 0;
-                case double d: return d != 0;
-                case decimal m: return m != 0;
-                case float f: return f != 0;
-                case short sh: return sh != 0;
-                case byte by: return by != 0;
-                case uint ui: return ui != 0;
-                case ulong ul: return ul != 0;
-                case ushort us: return us != 0;
-                case sbyte sb: return sb != 0;
-                // Arrays, List<T>, Dictionary: Count without enumerating
-                case ICollection c: return c.Count > 0;
-                // HashSet<T>, LINQ queries: evaluates up to the first element
-                case IEnumerable e:
-                    {
-                        var it = e.GetEnumerator();
-                        try { return it.MoveNext(); }
-                        finally { (it as IDisposable)?.Dispose(); }
-                    }
-                default: return true;
-            }
-        }
+        internal static bool IsTrue(object? value) => TemplateRuntime.IsTrue(value);
 
-        private object ResolveDynamic(object current, AccessPath remainingPath, bool allowMissing)
+        private object? ResolveDynamic(object? current, AccessPath remainingPath, bool allowMissing)
         {
             if (current == null)
                 return null;
             if (allowMissing)
             {
                 return TryGetDataAccessorFunction(current, remainingPath, out var accessor)
-                    ? accessor.Invoke(current)
+                    ? accessor!.Invoke(current)
                     : null;
             }
             var strictAccessor = GetDataAccessorFunction(current, remainingPath, null);
             return strictAccessor.Invoke(current);
         }
 
-        private static object TryGetDictValue<TValue>(IDictionary<string, TValue> dict, string key)
+        private static object? TryGetDictValue<TValue>(IDictionary<string, TValue> dict, string key)
         {
-            return dict.TryGetValue(key, out var value) ? (object)value : null;
+            return dict.TryGetValue(key, out var value) ? (object?)value : null;
         }
 
-        private static object TryGetReadOnlyDictValue<TValue>(IReadOnlyDictionary<string, TValue> dict, string key)
+        private static object? TryGetReadOnlyDictValue<TValue>(IReadOnlyDictionary<string, TValue> dict, string key)
         {
-            return dict.TryGetValue(key, out var value) ? (object)value : null;
+            return dict.TryGetValue(key, out var value) ? (object?)value : null;
         }
 
-        private static object TryGetNonGenericDictValue(IDictionary dict, string key)
+        private static object? TryGetNonGenericDictValue(IDictionary dict, string key)
         {
             return dict.Contains(key) ? dict[key] : null;
         }
@@ -1388,7 +1458,7 @@ namespace GosharpTemplate
             return list[index];
         }
 
-        private static object GetNonGenericListElement(IList list, int index, string path)
+        private static object? GetNonGenericListElement(IList list, int index, string path)
         {
             if ((uint)index >= (uint)list.Count)
                 throw new TemplateExecutionException(
@@ -1405,7 +1475,7 @@ namespace GosharpTemplate
                 innerException: inner);
         }
 
-        private static bool TryGetGenericInterfaceArgument(Type type, Type genericInterfaceDef, out Type typeArg)
+        private static bool TryGetGenericInterfaceArgument(Type type, Type genericInterfaceDef, out Type? typeArg)
         {
             if (type.IsInterface && type.IsGenericType && type.GetGenericTypeDefinition() == genericInterfaceDef)
             {
@@ -1424,7 +1494,7 @@ namespace GosharpTemplate
             return false;
         }
 
-        private static bool TryGetStringDictionaryValueType(Type type, Type genericDictDef, out Type valueType)
+        private static bool TryGetStringDictionaryValueType(Type type, Type genericDictDef, out Type? valueType)
         {
             if (type.IsInterface && type.IsGenericType && type.GetGenericTypeDefinition() == genericDictDef)
             {
@@ -1451,13 +1521,13 @@ namespace GosharpTemplate
             return false;
         }
 
-        private static bool TryBindMember(Expression instance, string memberName, string fullPath, out Expression result, out string error)
+        private static bool TryBindMember(Expression instance, string memberName, string fullPath, out Expression? result, out string? error)
         {
             var type = instance.Type;
 
             if (TryGetStringDictionaryValueType(type, typeof(IDictionary<,>), out var dictValType))
             {
-                var method = TryGetDictValueMethod.MakeGenericMethod(dictValType);
+                var method = TryGetDictValueMethod.MakeGenericMethod(dictValType!);
                 result = Expression.Call(method, instance, Expression.Constant(memberName));
                 error = null;
                 return true;
@@ -1465,7 +1535,7 @@ namespace GosharpTemplate
 
             if (TryGetStringDictionaryValueType(type, typeof(IReadOnlyDictionary<,>), out var roDictValType))
             {
-                var method = TryGetReadOnlyDictValueMethod.MakeGenericMethod(roDictValType);
+                var method = TryGetReadOnlyDictValueMethod.MakeGenericMethod(roDictValType!);
                 result = Expression.Call(method, instance, Expression.Constant(memberName));
                 error = null;
                 return true;
@@ -1516,7 +1586,7 @@ namespace GosharpTemplate
             return false;
         }
 
-        private static PropertyInfo FindIntIndexer(Type type)
+        private static PropertyInfo? FindIntIndexer(Type type)
         {
             const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly;
             for (var t = type; t != null; t = t.BaseType)
@@ -1545,13 +1615,13 @@ namespace GosharpTemplate
             return null;
         }
 
-        private static bool TryBindIndex(Expression instance, int index, string fullPath, out Expression result, out string error)
+        private static bool TryBindIndex(Expression instance, int index, string fullPath, out Expression? result, out string? error)
         {
             var type = instance.Type;
 
             if (type.IsArray && type.GetArrayRank() == 1)
             {
-                var method = GetArrayElementMethod.MakeGenericMethod(type.GetElementType());
+                var method = GetArrayElementMethod.MakeGenericMethod(type.GetElementType()!);
                 result = Expression.Call(method, instance, Expression.Constant(index), Expression.Constant(fullPath));
                 error = null;
                 return true;
@@ -1559,7 +1629,7 @@ namespace GosharpTemplate
 
             if (TryGetGenericInterfaceArgument(type, typeof(IReadOnlyList<>), out var roElemType))
             {
-                var method = GetReadOnlyListElementMethod.MakeGenericMethod(roElemType);
+                var method = GetReadOnlyListElementMethod.MakeGenericMethod(roElemType!);
                 result = Expression.Call(method, instance, Expression.Constant(index), Expression.Constant(fullPath));
                 error = null;
                 return true;
@@ -1567,7 +1637,7 @@ namespace GosharpTemplate
 
             if (TryGetGenericInterfaceArgument(type, typeof(IList<>), out var listElemType))
             {
-                var method = GetListElementMethod.MakeGenericMethod(listElemType);
+                var method = GetListElementMethod.MakeGenericMethod(listElemType!);
                 result = Expression.Call(method, instance, Expression.Constant(index), Expression.Constant(fullPath));
                 error = null;
                 return true;
@@ -1600,37 +1670,42 @@ namespace GosharpTemplate
             return false;
         }
 
-        private bool TryCreateAccessorFunc(Type rootType, AccessPath path, bool allowMissing, out Func<object, object> accessor, out string error)
+        private bool TryBuildPathExpression(
+            ParameterExpression objParameterExpr,
+            Type rootType,
+            AccessPath path,
+            bool allowMissing,
+            LabelTarget returnTarget,
+            Expression? nullReturnValue,
+            List<ParameterExpression> variables,
+            List<Expression> body,
+            out Expression? current,
+            out string? error)
         {
-            var objParameterExpr = Expression.Parameter(typeof(object), "instance");
-            var returnTarget = Expression.Label(typeof(object));
-            var variables = new List<ParameterExpression>();
-            var body = new List<Expression>();
+            Expression expr = Expression.Convert(objParameterExpr, rootType);
 
-            Expression current = Expression.Convert(objParameterExpr, rootType);
-
-            void AddNullGuard()
+            void AddNullGuard(ref Expression guarded)
             {
-                var underlying = Nullable.GetUnderlyingType(current.Type);
+                var underlying = Nullable.GetUnderlyingType(guarded.Type);
                 if (underlying != null)
                 {
-                    var temp = Expression.Variable(current.Type);
+                    var temp = Expression.Variable(guarded.Type);
                     variables.Add(temp);
-                    body.Add(Expression.Assign(temp, current));
+                    body.Add(Expression.Assign(temp, guarded));
                     body.Add(Expression.IfThen(
                         Expression.Not(Expression.Property(temp, "HasValue")),
-                        Expression.Return(returnTarget, Expression.Constant(null, typeof(object)))));
-                    current = Expression.Property(temp, "Value");
+                        nullReturnValue != null ? Expression.Return(returnTarget, nullReturnValue) : Expression.Return(returnTarget)));
+                    guarded = Expression.Property(temp, "Value");
                 }
-                else if (!current.Type.IsValueType)
+                else if (!guarded.Type.IsValueType)
                 {
-                    var temp = Expression.Variable(current.Type);
+                    var temp = Expression.Variable(guarded.Type);
                     variables.Add(temp);
-                    body.Add(Expression.Assign(temp, current));
+                    body.Add(Expression.Assign(temp, guarded));
                     body.Add(Expression.IfThen(
-                        Expression.ReferenceEqual(temp, Expression.Constant(null, current.Type)),
-                        Expression.Return(returnTarget, Expression.Constant(null, typeof(object)))));
-                    current = temp;
+                        Expression.ReferenceEqual(temp, Expression.Constant(null, guarded.Type)),
+                        nullReturnValue != null ? Expression.Return(returnTarget, nullReturnValue) : Expression.Return(returnTarget)));
+                    guarded = temp;
                 }
             }
 
@@ -1639,16 +1714,16 @@ namespace GosharpTemplate
             {
                 if (i > 0)
                 {
-                    AddNullGuard();
+                    AddNullGuard(ref expr);
                 }
 
-                if (current.Type == typeof(object))
+                if (expr.Type == typeof(object))
                 {
                     var remaining = path.Slice(i);
-                    current = Expression.Call(
+                    expr = Expression.Call(
                         Expression.Constant(this),
                         ResolveDynamicMethod,
-                        current,
+                        expr,
                         Expression.Constant(remaining),
                         Expression.Constant(allowMissing));
                     break;
@@ -1657,30 +1732,217 @@ namespace GosharpTemplate
                 var seg = segments[i];
                 if (seg.IsIndex)
                 {
-                    if (!TryBindIndex(current, seg.Index, path.RawPath, out current, out error))
+                    if (!TryBindIndex(expr, seg.Index, path.RawPath, out var nextExpr, out error))
                     {
-                        accessor = null;
+                        current = null;
                         return false;
                     }
+                    expr = nextExpr!;
                 }
                 else
                 {
-                    if (!TryBindMember(current, seg.MemberName, path.RawPath, out current, out error))
+                    if (!TryBindMember(expr, seg.MemberName!, path.RawPath, out var nextExpr, out error))
                     {
-                        accessor = null;
+                        current = null;
                         return false;
                     }
+                    expr = nextExpr!;
                 }
             }
 
-            body.Add(Expression.Label(returnTarget, Expression.Convert(current, typeof(object))));
-            var block = Expression.Block(variables, body);
-            accessor = Expression.Lambda<Func<object, object>>(block, objParameterExpr).Compile();
+            current = expr;
             error = null;
             return true;
         }
 
-        internal bool TryGetDataAccessorFunction(object data, AccessPath path, out Func<object, object> accessor)
+        private bool TryCreateAccessorFunc(Type rootType, AccessPath path, bool allowMissing, out Func<object?, object?>? accessor, out string? error)
+        {
+            var objParameterExpr = Expression.Parameter(typeof(object), "instance");
+            var returnTarget = Expression.Label(typeof(object));
+            var variables = new List<ParameterExpression>();
+            var body = new List<Expression>();
+
+            if (!TryBuildPathExpression(
+                objParameterExpr,
+                rootType,
+                path,
+                allowMissing,
+                returnTarget,
+                Expression.Constant(null, typeof(object)),
+                variables,
+                body,
+                out var current,
+                out error))
+            {
+                accessor = null;
+                return false;
+            }
+
+            body.Add(Expression.Label(returnTarget, Expression.Convert(current!, typeof(object))));
+            var block = Expression.Block(variables, body);
+            accessor = Expression.Lambda<Func<object?, object?>>(block, objParameterExpr).Compile();
+            return true;
+        }
+
+        private static Expression BuildWriteCall<TOutput>(
+            Expression valueExpr,
+            ParameterExpression outputParam,
+            ParameterExpression providerParam,
+            ParameterExpression autoEscapeParam)
+            where TOutput : struct, ITemplateOutput
+        {
+            var outputType = typeof(TOutput);
+            var type = valueExpr.Type;
+
+            if (type == typeof(string))
+                return Expression.Call(WriteStringMethod.MakeGenericMethod(outputType), outputParam, valueExpr, autoEscapeParam);
+            if (type == typeof(RawHtml))
+                return Expression.Call(WriteRawHtmlMethod.MakeGenericMethod(outputType), outputParam, valueExpr);
+            if (type == typeof(bool))
+                return Expression.Call(WriteBoolMethod.MakeGenericMethod(outputType), outputParam, valueExpr);
+            if (type == typeof(char))
+                return Expression.Call(WriteCharMethod.MakeGenericMethod(outputType), outputParam, valueExpr, autoEscapeParam);
+            if (type == typeof(int))
+                return Expression.Call(WriteInt32Method.MakeGenericMethod(outputType), outputParam, valueExpr, providerParam, autoEscapeParam);
+            if (type == typeof(long))
+                return Expression.Call(WriteInt64Method.MakeGenericMethod(outputType), outputParam, valueExpr, providerParam, autoEscapeParam);
+            if (type == typeof(double))
+                return Expression.Call(WriteDoubleMethod.MakeGenericMethod(outputType), outputParam, valueExpr, providerParam, autoEscapeParam);
+            if (type == typeof(decimal))
+                return Expression.Call(WriteDecimalMethod.MakeGenericMethod(outputType), outputParam, valueExpr, providerParam, autoEscapeParam);
+            if (type == typeof(float))
+                return Expression.Call(WriteSingleMethod.MakeGenericMethod(outputType), outputParam, valueExpr, providerParam, autoEscapeParam);
+            if (type == typeof(short))
+                return Expression.Call(WriteInt16Method.MakeGenericMethod(outputType), outputParam, valueExpr, providerParam, autoEscapeParam);
+            if (type == typeof(byte))
+                return Expression.Call(WriteByteMethod.MakeGenericMethod(outputType), outputParam, valueExpr, providerParam, autoEscapeParam);
+            if (type == typeof(uint))
+                return Expression.Call(WriteUInt32Method.MakeGenericMethod(outputType), outputParam, valueExpr, providerParam, autoEscapeParam);
+            if (type == typeof(ulong))
+                return Expression.Call(WriteUInt64Method.MakeGenericMethod(outputType), outputParam, valueExpr, providerParam, autoEscapeParam);
+            if (type == typeof(ushort))
+                return Expression.Call(WriteUInt16Method.MakeGenericMethod(outputType), outputParam, valueExpr, providerParam, autoEscapeParam);
+            if (type == typeof(sbyte))
+                return Expression.Call(WriteSByteMethod.MakeGenericMethod(outputType), outputParam, valueExpr, providerParam, autoEscapeParam);
+            if (type == typeof(DateTime))
+                return Expression.Call(WriteDateTimeMethod.MakeGenericMethod(outputType), outputParam, valueExpr, providerParam, autoEscapeParam);
+            if (type == typeof(DateTimeOffset))
+                return Expression.Call(WriteDateTimeOffsetMethod.MakeGenericMethod(outputType), outputParam, valueExpr, providerParam, autoEscapeParam);
+            if (type == typeof(TimeSpan))
+                return Expression.Call(WriteTimeSpanMethod.MakeGenericMethod(outputType), outputParam, valueExpr, providerParam, autoEscapeParam);
+            if (type == typeof(Guid))
+                return Expression.Call(WriteGuidMethod.MakeGenericMethod(outputType), outputParam, valueExpr);
+
+            var asObj = type == typeof(object) ? valueExpr : Expression.Convert(valueExpr, typeof(object));
+            return Expression.Call(WriteObjectValueMethod.MakeGenericMethod(outputType), outputParam, asObj, providerParam, autoEscapeParam);
+        }
+
+        private bool TryCreateValueWriter<TOutput>(Type rootType, AccessPath path, out ValueWriter<TOutput>? writer, out string? error)
+            where TOutput : struct, ITemplateOutput
+        {
+            var objParam = Expression.Parameter(typeof(object), "instance");
+            var outputParam = Expression.Parameter(typeof(TOutput).MakeByRefType(), "output");
+            var providerParam = Expression.Parameter(typeof(IFormatProvider), "provider");
+            var autoEscapeParam = Expression.Parameter(typeof(bool), "autoEscape");
+            var returnTarget = Expression.Label(typeof(void));
+            var variables = new List<ParameterExpression>();
+            var body = new List<Expression>();
+
+            if (!TryBuildPathExpression(
+                objParam,
+                rootType,
+                path,
+                allowMissing: false,
+                returnTarget,
+                nullReturnValue: null,
+                variables,
+                body,
+                out var current,
+                out error))
+            {
+                writer = null;
+                return false;
+            }
+
+            if (Nullable.GetUnderlyingType(current!.Type) != null)
+            {
+                var temp = Expression.Variable(current.Type);
+                variables.Add(temp);
+                body.Add(Expression.Assign(temp, current));
+                body.Add(Expression.IfThen(
+                    Expression.Property(temp, "HasValue"),
+                    BuildWriteCall<TOutput>(Expression.Property(temp, "Value"), outputParam, providerParam, autoEscapeParam)));
+            }
+            else
+            {
+                body.Add(BuildWriteCall<TOutput>(current, outputParam, providerParam, autoEscapeParam));
+            }
+
+            body.Add(Expression.Label(returnTarget));
+            var block = Expression.Block(variables, body);
+            writer = Expression.Lambda<ValueWriter<TOutput>>(block, objParam, outputParam, providerParam, autoEscapeParam).Compile();
+            return true;
+        }
+
+        private ConcurrentDictionary<(Type, string), ValueWriter<TOutput>>? GetTypedWriterCache<TOutput>()
+            where TOutput : struct, ITemplateOutput
+        {
+            if (typeof(TOutput) == typeof(StringBuilderOutput))
+                return (ConcurrentDictionary<(Type, string), ValueWriter<TOutput>>)(object)sbValueWriters;
+            if (typeof(TOutput) == typeof(TextWriterOutput))
+                return (ConcurrentDictionary<(Type, string), ValueWriter<TOutput>>)(object)twValueWriters;
+            return null;
+        }
+
+        private ValueWriter<TOutput> GetValueWriter<TOutput>(
+            ConcurrentDictionary<(Type, string), ValueWriter<TOutput>>? typedCache,
+            object? data,
+            AccessPath path,
+            string templateName)
+            where TOutput : struct, ITemplateOutput
+        {
+            if (data is null)
+            {
+                throw new TemplateExecutionException(
+                    $"Cannot evaluate '{path.RawPath}': data is null.",
+                    templateName,
+                    path.RawPath);
+            }
+
+            var dataType = data.GetType();
+            if (typedCache != null)
+            {
+                var key = (dataType, path.RawPath);
+                if (typedCache.TryGetValue(key, out var cached))
+                {
+                    return cached;
+                }
+
+                if (!TryCreateValueWriter<TOutput>(dataType, path, out var writer, out var error))
+                {
+                    throw new TemplateExecutionException(error!, templateName, path.RawPath);
+                }
+
+                return typedCache.GetOrAdd(key, writer!);
+            }
+            else
+            {
+                var key = (dataType, path.RawPath, typeof(TOutput));
+                if (otherValueWriters.TryGetValue(key, out var cached))
+                {
+                    return (ValueWriter<TOutput>)cached;
+                }
+
+                if (!TryCreateValueWriter<TOutput>(dataType, path, out var writer, out var error))
+                {
+                    throw new TemplateExecutionException(error!, templateName, path.RawPath);
+                }
+
+                return (ValueWriter<TOutput>)otherValueWriters.GetOrAdd(key, writer!);
+            }
+        }
+
+        internal bool TryGetDataAccessorFunction(object? data, AccessPath path, out Func<object?, object?>? accessor)
         {
             if (path.IsRoot)
             {
@@ -1707,7 +1969,7 @@ namespace GosharpTemplate
             return stored != null;
         }
 
-        internal Func<object, object> GetDataAccessorFunction(object data, AccessPath path, string templateName)
+        internal Func<object?, object?> GetDataAccessorFunction(object? data, AccessPath path, string? templateName)
         {
             if (path.IsRoot)
             {
@@ -1729,10 +1991,10 @@ namespace GosharpTemplate
 
             if (!TryCreateAccessorFunc(key.Item1, path, allowMissing: false, out var accessor, out var error))
             {
-                throw new TemplateExecutionException(error, templateName, path.RawPath);
+                throw new TemplateExecutionException(error!, templateName, path.RawPath);
             }
 
-            return accessors.GetOrAdd(key, accessor);
+            return accessors.GetOrAdd(key, accessor)!;
         }
     }
 
@@ -1788,12 +2050,12 @@ namespace GosharpTemplate
 
     internal readonly struct PathSegment
     {
-        internal readonly string MemberName;
+        internal readonly string? MemberName;
         internal readonly int Index;
 
         internal bool IsIndex => MemberName == null;
 
-        private PathSegment(string memberName, int index)
+        private PathSegment(string? memberName, int index)
         {
             MemberName = memberName;
             Index = index;
@@ -1847,6 +2109,10 @@ namespace GosharpTemplate
         Root,
         End,
         Else,
+        ElseIf,
+        ElseWith,
+        Break,
+        Continue,
         Html,
         Ident,
         Define,
@@ -1886,11 +2152,11 @@ namespace GosharpTemplate
     internal readonly struct FuncArg
     {
         internal readonly int PathIdx;
-        internal readonly object Literal;
+        internal readonly object? Literal;
 
         internal bool IsPath => PathIdx >= 0;
 
-        private FuncArg(int pathIdx, object literal)
+        private FuncArg(int pathIdx, object? literal)
         {
             PathIdx = pathIdx;
             Literal = literal;
@@ -1898,7 +2164,7 @@ namespace GosharpTemplate
 
         internal static FuncArg ForPath(int pathIdx) => new FuncArg(pathIdx, null);
 
-        internal static FuncArg ForLiteral(object value) => new FuncArg(-1, value);
+        internal static FuncArg ForLiteral(object? value) => new FuncArg(-1, value);
     }
 
     internal readonly struct FuncCallData
@@ -2026,6 +2292,7 @@ namespace GosharpTemplate
     {
         internal ExprRef Expr;
         internal int ChildrenIdx;
+        internal int ChildrenIdxElse;
     }
 
     internal struct IfData

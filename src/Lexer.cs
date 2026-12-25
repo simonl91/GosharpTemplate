@@ -16,7 +16,7 @@ namespace GosharpTemplate
         private List<string> errorData;
         private List<Token> tokens;
 
-        public Lexer(ref string textInput)
+        public Lexer(string textInput)
         {
             text = textInput;
             newlineIndicies = new List<int>();
@@ -66,23 +66,6 @@ namespace GosharpTemplate
                 var c = Advance();
                 if (c == '\n') newlineIndicies.Add(current - 1);
             }
-        }
-
-        internal void PrintToken(Token token)
-        {
-            var line = GetLine(token.Start);
-            var endLine = GetLine(token.Start + token.Length);
-            var col = GetColumn(token.Start);
-            var endcol = GetColumn(token.Start + token.Length);
-            var sb = new StringBuilder();
-            if (line == endLine)
-                sb.Append($"{line} {col}-{endcol}:");
-            else
-                sb.Append($"{line}:{col}-{endLine}:{endcol}:");
-            sb.AppendLine(token.ToString());
-            //sb.AppendLine(template2.Substring(token.Start, token.Length));
-            sb.AppendLine(GetText(token));
-            Console.WriteLine(sb.ToString());
         }
 
         // tokenize inside of {{ }}
@@ -160,7 +143,7 @@ namespace GosharpTemplate
                     newlineIndicies.Add(current - 1);
                     return;
                 }
-                tokens.Add(ErrorToken($"'{c}' is not a valid inside '{{{{ ... }}}}'"));
+                tokens.Add(ErrorToken($"'{c}' is not valid inside '{{{{ ... }}}}'"));
             }
         }
 
@@ -210,6 +193,10 @@ namespace GosharpTemplate
                     return TokenKind.KeywordElse;
                 case "range":
                     return TokenKind.KeywordRange;
+                case "break":
+                    return TokenKind.KeywordBreak;
+                case "continue":
+                    return TokenKind.KeywordContinue;
                 case "true":
                     return TokenKind.KeywordTrue;
                 case "false":
@@ -233,7 +220,7 @@ namespace GosharpTemplate
             var i = 0;
             for (i = 0; i < newlineIndicies.Count; i++)
             {
-                if (index < newlineIndicies[i]) return i + 1;
+                if (index <= newlineIndicies[i]) return i + 1;
             }
             return i + 1;
         }
@@ -244,7 +231,7 @@ namespace GosharpTemplate
                 return index + 1;
             for (int i = 0; i < newlineIndicies.Count; i++)
             {
-                if (newlineIndicies[i] > index)
+                if (newlineIndicies[i] >= index)
                 {
                     if (i == 0) return index + 1;
                     return index - newlineIndicies[i - 1];
@@ -262,12 +249,60 @@ namespace GosharpTemplate
         {
             Debug.Assert(token.Kind == TokenKind.String,
                 "Expected string token");
-            return text.Substring(token.Start + 1, token.Length - 2);
+            var innerStart = token.Start + 1;
+            var innerLen = token.Length - 2;
+            var backslashIdx = text.IndexOf('\\', innerStart, innerLen);
+            if (backslashIdx < 0)
+                return text.Substring(innerStart, innerLen);
+
+            var sb = new StringBuilder(innerLen);
+            var end = innerStart + innerLen;
+            for (var i = innerStart; i < end; i++)
+            {
+                var c = text[i];
+                if (c == '\\' && i + 1 < end)
+                {
+                    var next = text[++i];
+                    switch (next)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case '\'': sb.Append('\''); break;
+                        case '0': sb.Append('\0'); break;
+                        default:
+                            sb.Append('\\');
+                            sb.Append(next);
+                            break;
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
         }
         private Token CreateString()
         {
             while (Peek() != '"' && !IsAtEnd())
             {
+                if (Peek() == '\\')
+                {
+                    Advance();
+                    if (IsAtEnd())
+                        return ErrorToken("Unterminated string.");
+                    if (Peek() == '\n')
+                    {
+                        newlineIndicies.Add(current);
+                        Advance();
+                        return ErrorToken("Unterminated string.");
+                    }
+                    Advance();
+                    continue;
+                }
                 if (Peek() == '\n')
                 {
                     newlineIndicies.Add(current);
@@ -337,7 +372,7 @@ namespace GosharpTemplate
             var length = current - start;
             var line = GetLine(start);
             var fromCol = GetColumn(start);
-            var toCol = fromCol + (length - 1);
+            var toCol = length > 0 ? fromCol + (length - 1) : fromCol;
             var extraDataIndex = errorData.Count;
             errorData.Add($"{line} {fromCol}-{toCol} error: {errorMessage}");
             var token = new Token()
@@ -370,7 +405,7 @@ namespace GosharpTemplate
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool IsAtStartComment()
         {
-            if (current + 1 >= text.Length) return false;
+            if (current >= text.Length) return false;
             if (Nth(-1) == '/' && Nth(0) == '*') return true;
             return false;
         }
@@ -456,6 +491,8 @@ namespace GosharpTemplate
         KeywordTemplate,
         KeywordEnd,
         KeywordRange,
+        KeywordBreak,
+        KeywordContinue,
         KeywordTrue,
         KeywordFalse,
         KeywordNull,

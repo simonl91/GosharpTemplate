@@ -2,32 +2,38 @@
 
   <PropertyGroup>
     <TargetFramework>netstandard2.1</TargetFramework>
-    <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
     <Title>GosharpTemplate</Title>
     <Authors>Simon Langlo</Authors>
-    <Version>0.1.12</Version>
-    <Description>Go-style templating library for c#</Description>
+    <Version>0.2.0</Version>
+    <Description>Lightweight, dependency-free Go-style templating library for C# with both a runtime engine and an optional compile-time Roslyn source generator with Dev hot-reload.</Description>
     <Copyright>Simon Langlo</Copyright>
-    <PackageProjectUrl>https://github.com/simonl91/GosharpTemplate</PackageProjectUrl>
+    <PackageProjectUrl>https://github.com/simonl91/GosharpTemplates</PackageProjectUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <RepositoryUrl>https://github.com/simonl91/GosharpTemplate</RepositoryUrl>
+    <RepositoryUrl>https://github.com/simonl91/GosharpTemplates</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <PackageTags>Csharp;golang;go;template;hmtl;templating;templates;go-style;go templates;</PackageTags>
+    <PackageTags>csharp;golang;go;template;html;templating;templates;go-style;go-templates;source-generator;aot</PackageTags>
     <NeutralLanguage>en</NeutralLanguage>
     <PackageLicenseFile>LICENSE</PackageLicenseFile>
-    <IncludeSymbols>True</IncludeSymbols>
-    <PackageReleaseNotes>With no longer crash on data members that does not exists</PackageReleaseNotes>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+    <PackageReleaseNotes>Production-readiness overhaul: HTML auto-escaping + RawHtml, depth limits, atomic parsing, thread-safe lock-free execution, streaming TextWriter/StringBuilder overloads, zero-alloc TryFormat writers, FuncMap + built-in Go functions, else if/else with/range..else/break/continue, and bundled Roslyn [GoTemplate] source generator with Debug hot-reload.</PackageReleaseNotes>
   </PropertyGroup>
 
   <ItemGroup>
-    <None Include="..\LICENSE">
-      <Pack>True</Pack>
-      <PackagePath>\</PackagePath>
-    </None>
-    <None Include="..\README.md">
-      <Pack>True</Pack>
-      <PackagePath>\</PackagePath>
-    </None>
+    <ProjectReference Include="..\generators\GosharpTemplate.Generators.csproj" ReferenceOutputAssembly="false" OutputItemType="Analyzer" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\LICENSE" Pack="true" PackagePath="\" />
+    <None Include="..\README.md" Pack="true" PackagePath="\" />
+    <None Include="..\generators\bin\$(Configuration)\netstandard2.0\GosharpTemplate.Generators.dll" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
   </ItemGroup>
 
 </Project>

@@ -13,11 +13,11 @@ namespace GosharpTemplate
         private static readonly HashSet<string> ReservedNames = new HashSet<string>(StringComparer.Ordinal)
         {
             "define", "block", "with", "template", "end", "if", "else", "range",
-            "true", "false", "null", "nil"
+            "break", "continue", "true", "false", "null", "nil"
         };
 
-        private readonly Dictionary<string, Func<object[], object>> funcs =
-            new Dictionary<string, Func<object[], object>>(StringComparer.Ordinal);
+        private readonly Dictionary<string, Func<object?[], object?>> funcs =
+            new Dictionary<string, Func<object?[], object?>>(StringComparer.Ordinal);
 
         /// <summary>
         /// Number of registered functions.
@@ -27,12 +27,12 @@ namespace GosharpTemplate
         /// <summary>
         /// Returns <c>true</c> if a function with <paramref name="name"/> is registered.
         /// </summary>
-        public bool Contains(string name) => name != null && funcs.ContainsKey(name);
+        public bool Contains(string? name) => name != null && funcs.ContainsKey(name);
 
         /// <summary>
         /// Removes the function with <paramref name="name"/> if present.
         /// </summary>
-        public bool Remove(string name) => name != null && funcs.Remove(name);
+        public bool Remove(string? name) => name != null && funcs.Remove(name);
 
         /// <summary>
         /// Registers a zero-argument function.
@@ -133,18 +133,18 @@ namespace GosharpTemplate
         }
 
         /// <summary>
-        /// Registers a variadic function receiving all evaluated arguments as an <c>object[]</c>.
+        /// Registers a variadic function receiving all evaluated arguments as an <c>object?[]</c>.
         /// </summary>
-        public FuncMap AddVariadic(string name, Func<object[], object> func)
+        public FuncMap AddVariadic(string name, Func<object?[], object?> func)
         {
             ValidateRegistration(name, func);
             funcs[name] = func;
             return this;
         }
 
-        internal Dictionary<string, Func<object[], object>> Snapshot()
+        internal Dictionary<string, Func<object?[], object?>> Snapshot()
         {
-            return new Dictionary<string, Func<object[], object>>(funcs, StringComparer.Ordinal);
+            return new Dictionary<string, Func<object?[], object?>>(funcs, StringComparer.Ordinal);
         }
 
         private static void ValidateRegistration(string name, object func)
@@ -164,7 +164,7 @@ namespace GosharpTemplate
                 throw new ArgumentException($"'{name}' is a reserved template keyword and cannot be used as a function name.", nameof(name));
         }
 
-        private static void EnsureArgCount(string funcName, object[] args, int expected)
+        private static void EnsureArgCount(string funcName, object?[] args, int expected)
         {
             var actual = args.Length;
             if (actual != expected)
@@ -175,7 +175,7 @@ namespace GosharpTemplate
             }
         }
 
-        private static T ConvertArg<T>(object value, string funcName, int argPosition)
+        private static T ConvertArg<T>(object? value, string funcName, int argPosition)
         {
             if (value is T typed)
                 return typed;
@@ -186,7 +186,7 @@ namespace GosharpTemplate
             if (value == null)
             {
                 if (!targetType.IsValueType || underlying != null)
-                    return default;
+                    return default!;
 
                 throw new TemplateExecutionException(
                     $"Argument {argPosition} of function '{funcName}' cannot be null (expected '{targetType.Name}').",
@@ -195,14 +195,14 @@ namespace GosharpTemplate
 
             var effectiveTarget = underlying ?? targetType;
             if (TryConvertNumeric(value, effectiveTarget, out var converted))
-                return (T)converted;
+                return (T)converted!;
 
             throw new TemplateExecutionException(
                 $"Argument {argPosition} of function '{funcName}' cannot convert '{value.GetType().Name}' to '{targetType.Name}'.",
                 expression: funcName);
         }
 
-        private static bool TryConvertNumeric(object value, Type targetType, out object converted)
+        private static bool TryConvertNumeric(object value, Type targetType, out object? converted)
         {
             if (IsNumericType(value.GetType()) && IsNumericType(targetType))
             {

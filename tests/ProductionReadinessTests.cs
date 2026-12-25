@@ -688,4 +688,225 @@ public class ProductionReadinessTests
 
         Assert.That(template.ExecuteTemplate("dict", (object)expando), Is.EqualTo("Dyn|Bergen|Linus|no|absent"));
     }
+
+    // --- Zero-alloc TryFormat & unboxed value writers ---
+
+    private readonly struct CustomPoint
+    {
+        public int X { get; }
+        public int Y { get; }
+        public CustomPoint(int x, int y) { X = x; Y = y; }
+        public override string ToString() => $"({X},{Y})";
+    }
+
+    private sealed class AllPrimitivesModel
+    {
+        public byte B { get; set; }
+        public sbyte SB { get; set; }
+        public short S { get; set; }
+        public ushort US { get; set; }
+        public int I { get; set; }
+        public uint UI { get; set; }
+        public long L { get; set; }
+        public ulong UL { get; set; }
+        public float F { get; set; }
+        public double D { get; set; }
+        public decimal M { get; set; }
+        public bool Flag { get; set; }
+        public char Ch { get; set; }
+        public DateTime Dt { get; set; }
+        public DateTimeOffset Dto { get; set; }
+        public TimeSpan Ts { get; set; }
+        public Guid Id { get; set; }
+        public int? NullableInt { get; set; }
+        public int? NullInt { get; set; }
+        public CustomPoint? NullableStruct { get; set; }
+        public CustomPoint? NullStruct { get; set; }
+        public RawHtml Raw { get; set; }
+    }
+
+    [Test]
+    public void AllPrimitivesAndNullablesFormatIdenticallyToToString()
+    {
+        var dt = new DateTime(2025, 6, 15, 12, 30, 45, DateTimeKind.Utc);
+        var dto = new DateTimeOffset(2025, 6, 15, 12, 30, 45, TimeSpan.FromHours(2));
+        var ts = new TimeSpan(1, 2, 3, 4);
+        var guid = new Guid("12345678-9abc-def0-1234-56789abcdef0");
+
+        var model = new AllPrimitivesModel
+        {
+            B = 250,
+            SB = -42,
+            S = -1234,
+            US = 54321,
+            I = -123456,
+            UI = 3000000000u,
+            L = -9000000000000L,
+            UL = 18000000000000000000UL,
+            F = 1.5f,
+            D = 3.25,
+            M = 99.95m,
+            Flag = true,
+            Ch = '<',
+            Dt = dt,
+            Dto = dto,
+            Ts = ts,
+            Id = guid,
+            NullableInt = 77,
+            NullInt = null,
+            NullableStruct = new CustomPoint(3, 4),
+            NullStruct = null,
+            Raw = new RawHtml("<b>raw</b>")
+        };
+
+        var tplText = "{{.B}}|{{.SB}}|{{.S}}|{{.US}}|{{.I}}|{{.UI}}|{{.L}}|{{.UL}}|{{.F}}|{{.D}}|{{.M}}|{{.Flag}}|{{.Ch}}|{{.Dt}}|{{.Dto}}|{{.Ts}}|{{.Id}}|{{.NullableInt}}|{{.NullInt}}|{{.NullableStruct}}|{{.NullStruct}}|{{.Raw}}";
+        var inv = CultureInfo.InvariantCulture;
+        var expectedPlain = string.Join("|",
+            model.B.ToString(inv),
+            model.SB.ToString(inv),
+            model.S.ToString(inv),
+            model.US.ToString(inv),
+            model.I.ToString(inv),
+            model.UI.ToString(inv),
+            model.L.ToString(inv),
+            model.UL.ToString(inv),
+            model.F.ToString(inv),
+            model.D.ToString(inv),
+            model.M.ToString(inv),
+            model.Flag.ToString(),
+            model.Ch.ToString(),
+            model.Dt.ToString(inv),
+            model.Dto.ToString(inv),
+            model.Ts.ToString(null, inv),
+            model.Id.ToString(),
+            "77",
+            "",
+            "(3,4)",
+            "",
+            "<b>raw</b>");
+
+        var plain = new Template();
+        plain.Parse("all", tplText);
+        Assert.That(plain.ExecuteTemplate("all", model), Is.EqualTo(expectedPlain));
+
+        // TextWriter path
+        using var sw = new StringWriter();
+        plain.ExecuteTemplate("all", model, sw);
+        Assert.That(sw.ToString(), Is.EqualTo(expectedPlain));
+
+        // HTML auto-escaping escapes '<' char but preserves RawHtml
+        var html = Template.CreateHtml();
+        html.Parse("all", tplText);
+        var expectedHtml = expectedPlain.Replace("|<|", "|&lt;|");
+        Assert.That(html.ExecuteTemplate("all", model), Is.EqualTo(expectedHtml));
+
+        // Dictionary<string, object?> boxed path hits WriteObjectValue TryFormat
+        var dict = new Dictionary<string, object?>
+        {
+            ["B"] = model.B, ["SB"] = model.SB, ["S"] = model.S, ["US"] = model.US,
+            ["I"] = model.I, ["UI"] = model.UI, ["L"] = model.L, ["UL"] = model.UL,
+            ["F"] = model.F, ["D"] = model.D, ["M"] = model.M, ["Flag"] = model.Flag,
+            ["Ch"] = model.Ch, ["Dt"] = model.Dt, ["Dto"] = model.Dto, ["Ts"] = model.Ts,
+            ["Id"] = model.Id, ["NullableInt"] = model.NullableInt, ["NullInt"] = model.NullInt,
+            ["NullableStruct"] = model.NullableStruct, ["NullStruct"] = model.NullStruct, ["Raw"] = model.Raw
+        };
+        Assert.That(plain.ExecuteTemplate("all", dict), Is.EqualTo(expectedPlain));
+        Assert.That(html.ExecuteTemplate("all", dict), Is.EqualTo(expectedHtml));
+    }
+
+    [Test]
+    public void CustomFormatProviderStillAppliesHtmlEscapingToFormattedValues()
+    {
+        var nfi = (NumberFormatInfo)CultureInfo.InvariantCulture.NumberFormat.Clone();
+        nfi.NegativeSign = "<neg>";
+
+        var template = Template.CreateHtml(new TemplateOptions { FormatProvider = nfi });
+        template.Parse("num", "{{.Val}}");
+
+        Assert.That(template.ExecuteTemplate("num", new { Val = -42 }), Is.EqualTo("&lt;neg&gt;42"));
+    }
+
+    [Test]
+    public void StreamingValueTypeRenderingDoesNotAllocatePerItem()
+    {
+        var template = Template.CreateHtml();
+        template.Parse("rows", "{{range .}}{{.I}}-{{.D}}-{{.Flag}}-{{.Ch}}-{{.Id}}-{{.NullableInt}}\n{{end}}");
+
+        var rows = Enumerable.Range(0, 500).Select(i => new AllPrimitivesModel
+        {
+            I = i,
+            D = i * 1.5,
+            Flag = i % 2 == 0,
+            Ch = 'A',
+            Id = new Guid(i, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+            NullableInt = i % 2 == 0 ? i : null
+        }).ToList();
+
+        // Warm up expression compilation and caches
+        template.ExecuteTemplate("rows", rows, TextWriter.Null);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        template.ExecuteTemplate("rows", rows, TextWriter.Null);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        // 500 items x 6 value fields = 3,000 value expressions; O(1) traversal overhead only (~1.8 KB)
+        Assert.That(allocated, Is.LessThan(4096), $"Expected O(1) allocation (<4096 B), got {allocated} B");
+    }
+
+    // --- P2-13: Lexer & NBSP trimming & ParseFile edge cases ---
+
+    [Test]
+    public void TrimMarkersOnlyTrimAsciiWhitespaceAndPreserveNbsp()
+    {
+        var template = new Template();
+        template.Parse("nbsp", "A \u00A0 {{- . -}} \u00A0 B");
+        Assert.That(template.ExecuteTemplate("nbsp", "X"), Is.EqualTo("A \u00A0X\u00A0 B"));
+    }
+
+    [Test]
+    public void UnterminatedCommentAtEofReportsUnterminatedComment()
+    {
+        var template = new Template();
+        var ex = Assert.Throws<TemplateParseException>(() => template.Parse("eof", "{{/*"));
+        Assert.That(ex!.Message, Does.Contain("Unterminated Comment"));
+    }
+
+    [Test]
+    public void LexerErrorLineAndColumnAccurateAtNewlineAndEof()
+    {
+        var template = new Template();
+        // Error on line 2 at EOF (length 0) should report Line == 2 and non-negative column span
+        var ex = Assert.Throws<TemplateParseException>(() => template.Parse("lines", "line1\n{{.A"));
+        Assert.That(ex!.Line, Is.EqualTo(2));
+        Assert.That(ex.Column, Is.GreaterThanOrEqualTo(1));
+        Assert.That(ex.Message, Does.Not.Contain("1-0"));
+    }
+
+    [Test]
+    public void ParseFileRegistersTemplateUnderExplicitNameWithoutCollisions()
+    {
+        var dirA = Path.Combine(Path.GetTempPath(), "gosharp_pf_a_" + Guid.NewGuid().ToString("N"));
+        var dirB = Path.Combine(Path.GetTempPath(), "gosharp_pf_b_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dirA);
+        Directory.CreateDirectory(dirB);
+        try
+        {
+            var fileA = Path.Combine(dirA, "index.html");
+            var fileB = Path.Combine(dirB, "index.html");
+            File.WriteAllText(fileA, "A:{{.}}");
+            File.WriteAllText(fileB, "B:{{.}}");
+
+            var template = new Template();
+            template.ParseFile("admin/index.html", fileA);
+            template.ParseFile("public/index.html", fileB);
+
+            Assert.That(template.ExecuteTemplate("admin/index.html", "1"), Is.EqualTo("A:1"));
+            Assert.That(template.ExecuteTemplate("public/index.html", "2"), Is.EqualTo("B:2"));
+        }
+        finally
+        {
+            if (Directory.Exists(dirA)) Directory.Delete(dirA, recursive: true);
+            if (Directory.Exists(dirB)) Directory.Delete(dirB, recursive: true);
+        }
+    }
 }

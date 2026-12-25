@@ -1,4 +1,18 @@
-obj/
+# Build artifacts
 bin/
+obj/
+artifacts/
+*.nupkg
+*.snupkg
+
+# Test & coverage outputs
+TestResults/
+coverage*.xml
+
+# IDE & OS files
 .vs/
+.idea/
+*.user
+*.suo
 .DS_Store
+Thumbs.db

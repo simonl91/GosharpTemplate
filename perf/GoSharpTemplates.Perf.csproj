@@ -9,6 +9,17 @@
 
   <ItemGroup>
     <ProjectReference Include="..\src\GosharpTemplate.csproj" />
+    <ProjectReference Include="..\generators\GosharpTemplate.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AdditionalFiles Include="List.html" />
+    <Content Include="List.html">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="perf.go">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 
 </Project>
