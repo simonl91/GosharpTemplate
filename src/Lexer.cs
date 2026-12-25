@@ -21,7 +21,8 @@ namespace GosharpTemplate
             text = textInput;
             newlineIndicies = new List<int>();
             errorData = new List<string>();
-            tokens = new List<Token>(text.Length);
+            var initialCapacity = Math.Min(Math.Max(text.Length / 32, 8), 1024);
+            tokens = new List<Token>(initialCapacity);
         }
 
         internal List<Token> Lex()
@@ -111,8 +112,28 @@ namespace GosharpTemplate
                     tokens.Add(CreateIdentifier());
                     continue;
                 }
+                if (c >= '0' && c <= '9')
+                {
+                    tokens.Add(CreateNumber());
+                    continue;
+                }
+                if (c == '[')
+                {
+                    tokens.Add(MakeToken(TokenKind.OpenBracket));
+                    continue;
+                }
+                if (c == ']')
+                {
+                    tokens.Add(MakeToken(TokenKind.CloseBracket));
+                    continue;
+                }
                 if (c == '-')
                 {
+                    if (Peek() >= '0' && Peek() <= '9')
+                    {
+                        tokens.Add(CreateNumber());
+                        continue;
+                    }
                     tokens.Add(MakeToken(TokenKind.Dash));
                     continue;
                 }
@@ -145,15 +166,27 @@ namespace GosharpTemplate
 
         private Token CreateIdentifier()
         {
-            while (
-                char.IsLetterOrDigit(Peek()) || 
-                Peek() == '_' ||
-                Peek() == '[' ||
-                Peek() == ']'
-            ) Advance();
+            while (char.IsLetterOrDigit(Peek()) || Peek() == '_')
+                Advance();
 
             var identType = IdentifierType();
             return MakeToken(identType);
+        }
+
+        private Token CreateNumber()
+        {
+            while (Peek() >= '0' && Peek() <= '9')
+                Advance();
+
+            if (Peek() == '.' && current + 1 < text.Length && text[current + 1] >= '0' && text[current + 1] <= '9')
+            {
+                Advance(); // '.'
+                while (Peek() >= '0' && Peek() <= '9')
+                    Advance();
+                return MakeToken(TokenKind.Float);
+            }
+
+            return MakeToken(TokenKind.Number);
         }
 
         private TokenKind IdentifierType()
@@ -177,6 +210,13 @@ namespace GosharpTemplate
                     return TokenKind.KeywordElse;
                 case "range":
                     return TokenKind.KeywordRange;
+                case "true":
+                    return TokenKind.KeywordTrue;
+                case "false":
+                    return TokenKind.KeywordFalse;
+                case "null":
+                case "nil":
+                    return TokenKind.KeywordNull;
                 default:
                     return TokenKind.Ident;
             }
@@ -396,8 +436,12 @@ namespace GosharpTemplate
     {
         OpenBraceDouble,
         ClosingBraceDouble,
+        OpenBracket,
+        CloseBracket,
         Dot,
         Ident,
+        Number,
+        Float,
         Html,
         String,
         Comment,
@@ -412,6 +456,9 @@ namespace GosharpTemplate
         KeywordTemplate,
         KeywordEnd,
         KeywordRange,
+        KeywordTrue,
+        KeywordFalse,
+        KeywordNull,
     }
 
 }

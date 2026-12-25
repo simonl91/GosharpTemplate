@@ -1,11 +1,14 @@
+using System;
+using System.Globalization;
 using System.IO;
 using System.Text;
-using System;
 
 namespace GosharpTemplate
 {
     /// <summary>
-    /// Represents the parsed representation of a template
+    /// Represents a parsed collection of templates.
+    /// Thread-safe: <see cref="ExecuteTemplate(string, object)"/> reads lock-free from an immutable compiled snapshot,
+    /// and <see cref="Parse"/> / <see cref="ParseFiles"/> serialize mutations and publish new snapshots atomically.
     /// <example>
     /// <code>
     /// var template = new Template();
@@ -16,19 +19,62 @@ namespace GosharpTemplate
     /// </summary>
     public class Template
     {
-        private string[] fileNames;
-        private string[] files;
-        private Parser parser;
+        private readonly Parser parser;
 
-        public Template()
+        public Template() : this(null)
         {
-            parser = new Parser();
-            fileNames = new string[0];
-            files = new string[0];
         }
 
         /// <summary>
-        /// Parse the content of one or multiple template files
+        /// Creates a new <see cref="Template"/> instance with the specified <paramref name="options"/>.
+        /// </summary>
+        /// <param name="options">Optional configuration for escaping, formatting, and depth limits.</param>
+        public Template(TemplateOptions options)
+        {
+            var autoEscapeHtml = false;
+            var maxParseDepth = TemplateOptions.DefaultMaxParseDepth;
+            var maxExecutionDepth = TemplateOptions.DefaultMaxExecutionDepth;
+            IFormatProvider formatProvider = CultureInfo.InvariantCulture;
+            System.Collections.Generic.Dictionary<string, Func<object[], object>> funcs = null;
+
+            if (options != null)
+            {
+                if (options.MaxParseDepth <= 0)
+                    throw new ArgumentOutOfRangeException(nameof(options), options.MaxParseDepth, "MaxParseDepth must be greater than zero.");
+                if (options.MaxExecutionDepth <= 0)
+                    throw new ArgumentOutOfRangeException(nameof(options), options.MaxExecutionDepth, "MaxExecutionDepth must be greater than zero.");
+
+                autoEscapeHtml = options.AutoEscapeHtml;
+                maxParseDepth = options.MaxParseDepth;
+                maxExecutionDepth = options.MaxExecutionDepth;
+                formatProvider = options.FormatProvider ?? CultureInfo.InvariantCulture;
+                funcs = options.Funcs?.Snapshot();
+            }
+
+            parser = new Parser(autoEscapeHtml, maxParseDepth, maxExecutionDepth, formatProvider, funcs);
+        }
+
+        /// <summary>
+        /// Creates a new <see cref="Template"/> with HTML auto-escaping enabled.
+        /// Values wrapped in <see cref="RawHtml"/> bypass escaping.
+        /// </summary>
+        public static Template CreateHtml(TemplateOptions options = null)
+        {
+            var effective = options == null
+                ? new TemplateOptions { AutoEscapeHtml = true }
+                : new TemplateOptions
+                {
+                    AutoEscapeHtml = true,
+                    MaxParseDepth = options.MaxParseDepth,
+                    MaxExecutionDepth = options.MaxExecutionDepth,
+                    FormatProvider = options.FormatProvider ?? CultureInfo.InvariantCulture,
+                    Funcs = options.Funcs
+                };
+            return new Template(effective);
+        }
+
+        /// <summary>
+        /// Parse the content of one or multiple template files atomically.
         /// <example>
         /// <code>
         /// var template = new Template();
@@ -38,21 +84,23 @@ namespace GosharpTemplate
         /// </summary>
         public void ParseFiles(params string[] filesPaths)
         {
-            fileNames = new string[filesPaths.Length];
-            files = new string[filesPaths.Length];
+            if (filesPaths == null)
+                throw new ArgumentNullException(nameof(filesPaths));
+
+            var fileNames = new string[filesPaths.Length];
+            var files = new string[filesPaths.Length];
             for (var i = 0; i < filesPaths.Length; i++)
             {
-                var fileName = Path.GetFileName(filesPaths[i]);
-                if (!File.Exists(filesPaths[i]))
-                    throw new ArgumentException($"File '{fileName}' does not exist.");
-                fileNames[i] = fileName;
-                files[i] = File.ReadAllText(filesPaths[i]);
+                var path = filesPaths[i];
+                if (string.IsNullOrWhiteSpace(path))
+                    throw new ArgumentException("File path cannot be null or whitespace.", nameof(filesPaths));
+                if (!File.Exists(path))
+                    throw new FileNotFoundException($"Template file '{path}' does not exist.", path);
+                fileNames[i] = Path.GetFileName(path);
+                files[i] = File.ReadAllText(path);
             }
-            for (var i = 0; i < files.Length; i++)
-            {
-                var lexer = new Lexer(ref files[i]);
-                parser.Parse(lexer, fileNames[i]);
-            }
+
+            parser.ParseBatch(fileNames, files);
         }
 
         /// <summary>
@@ -69,51 +117,80 @@ namespace GosharpTemplate
         /// <param name="text">Text representation of the template</param>
         public void Parse(string name, string text)
         {
+            if (name == null)
+                throw new ArgumentNullException(nameof(name));
+            if (string.IsNullOrEmpty(name))
+                throw new ArgumentException("Template name cannot be empty.", nameof(name));
+            if (text == null)
+                throw new ArgumentNullException(nameof(text));
+
             var lexer = new Lexer(ref text);
             parser.Parse(lexer, name);
         }
 
         /// <summary>
         /// Search for a template/define/block with the name: <paramref name="name"/>.<br/>
-        /// Evaluate the parsed template with the parameter <paramref name="data"/>
+        /// Evaluate the parsed template with the parameter <paramref name="data"/>.
         /// </summary>
-        /// <param name="name"></param>
-        /// <param name="data"></param>
-        /// <returns>string representation of the evaluated template</returns>
-        /// <exception cref="Exception" />
+        /// <param name="name">Name of the template, define, or block to execute.</param>
+        /// <param name="data">Data model passed to the template (may be null).</param>
+        /// <returns>String representation of the evaluated template.</returns>
+        /// <exception cref="TemplateExecutionException" />
         public string ExecuteTemplate(string name, object data)
         {
             var sb = new StringBuilder();
-            var childrenIdx = parser.FindTemplateChildrenIdx(name);
-            parser.Eval(parser.allChildren[childrenIdx], data, sb);
+            ExecuteTemplate(name, data, sb);
             return sb.ToString();
         }
 
+        /// <summary>
+        /// Evaluate the parsed template <paramref name="name"/> with <paramref name="data"/>,
+        /// appending output directly to <paramref name="output"/>.
+        /// </summary>
+        public void ExecuteTemplate(string name, object data, StringBuilder output)
+        {
+            ValidateTemplateName(name);
+            if (output == null)
+                throw new ArgumentNullException(nameof(output));
+
+            var writer = new StringBuilderOutput(output);
+            parser.Execute(name, data, ref writer);
+        }
+
+        /// <summary>
+        /// Evaluate the parsed template <paramref name="name"/> with <paramref name="data"/>,
+        /// streaming output directly to <paramref name="writer"/> without buffering the entire result in memory.
+        /// </summary>
+        public void ExecuteTemplate(string name, object data, TextWriter writer)
+        {
+            ValidateTemplateName(name);
+            if (writer == null)
+                throw new ArgumentNullException(nameof(writer));
+
+            var output = new TextWriterOutput(writer);
+            parser.Execute(name, data, ref output);
+        }
 
         /// <summary>
         /// Search for a template/define/block with the name: <paramref name="name"/>.<br/>
         /// Evaluate the parsed template with the parameter <paramref name="data"/>. <br/>
         /// This method uses go-style error handling, use ExecuteTemplate if you prefer exceptions.
         /// </summary>
-        /// <param name="name"></param>
-        /// <param name="data"></param>
+        /// <param name="name">Name of the template, define, or block to execute.</param>
+        /// <param name="data">Data model passed to the template (may be null).</param>
         /// <returns>
-        /// 1: string of the evaluated template<br/>
-        /// 2: string with error message.
+        /// Tuple containing <c>Result</c> (evaluated template string) and <c>Error</c> (error message, or null on success).
         /// <code>
         /// var (result, err) = template.ExecuteTemplateErr("foo", data);
         /// if (err != null) return; //handle error
         /// await context.WriteAsync(result);
         /// </code>
         /// </returns>
-        public (string, string) ExecuteTemplateErr(string name, object data)
+        public (string Result, string Error) ExecuteTemplateErr(string name, object data)
         {
-            var sb = new StringBuilder();
             try
             {
-                var childrenIdx = parser.FindTemplateChildrenIdx(name);
-                parser.Eval(parser.allChildren[childrenIdx], data, sb);
-                return (sb.ToString(), null);
+                return (ExecuteTemplate(name, data), null);
             }
             catch (Exception e)
             {
@@ -121,6 +198,12 @@ namespace GosharpTemplate
             }
         }
 
+        private static void ValidateTemplateName(string name)
+        {
+            if (name == null)
+                throw new ArgumentNullException(nameof(name));
+            if (string.IsNullOrEmpty(name))
+                throw new ArgumentException("Template name cannot be empty.", nameof(name));
+        }
     }
-
 }

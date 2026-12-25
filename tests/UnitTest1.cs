@@ -245,7 +245,7 @@ Josie"
     public void TestUnterminatedActionAtEof(string text)
     {
         var template = new Template();
-        Assert.Throws<ArgumentException>(() => template.Parse("root", text));
+        Assert.Throws<TemplateParseException>(() => template.Parse("root", text));
     }
 
     [TestCase("{{range .}}a{{else}}b{{end}}")]
@@ -255,7 +255,7 @@ Josie"
     public void TestMisplacedElseAndEnd(string text)
     {
         var template = new Template();
-        Assert.That(() => template.Parse("root", text), Throws.TypeOf<Exception>());
+        Assert.That(() => template.Parse("root", text), Throws.TypeOf<TemplateParseException>());
     }
 
     [Test]
@@ -275,16 +275,14 @@ Josie"
     public void TestInvalidArrayIndex()
     {
         var template = new Template();
-        template.Parse("root", "{{.Items[x]}}");
-        Assert.Throws<ArgumentException>(() =>
-            template.ExecuteTemplate("root", new { Items = new[] { "first", "second" } }));
+        Assert.Throws<TemplateParseException>(() => template.Parse("root", "{{.Items[x]}}"));
     }
 
     [Test]
     public void TestParseAfterFailedParse()
     {
         var template = new Template();
-        Assert.Throws<ArgumentException>(() => template.Parse("bad", "{{\"abc"));
+        Assert.Throws<TemplateParseException>(() => template.Parse("bad", "{{\"abc"));
         template.Parse("good", "hi");
         Assert.That(template.ExecuteTemplate("good", null!), Is.EqualTo("hi"));
     }
@@ -339,7 +337,7 @@ Josie"
         var template = new Template();
         template.Parse("root", @"{{define ""t""}}{{.Name}}{{end}}{{template ""t""}}");
         Assert.That(() => template.ExecuteTemplate("root", new { Name = "x" }),
-            Throws.ArgumentException.With.Message.Contains(".Name"));
+            Throws.TypeOf<TemplateExecutionException>().With.Message.Contains(".Name"));
     }
 
     [Test]

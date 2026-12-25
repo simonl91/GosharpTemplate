@@ -1,77 +1,140 @@
-using System.Diagnostics;
-using System.Linq;
+using System;
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Linq.Expressions;
+using System.Reflection;
+using System.Text;
 
 namespace GosharpTemplate
 {
     using Nodes = List<Node>;
-    using System.Text;
-    using System;
-    using System.Linq.Expressions;
 
+    internal interface ITemplateOutput
+    {
+        void Write(string value);
+        void Write(ReadOnlySpan<char> value);
+    }
+
+    internal struct StringBuilderOutput : ITemplateOutput
+    {
+        private readonly StringBuilder sb;
+
+        public StringBuilderOutput(StringBuilder sb)
+        {
+            this.sb = sb;
+        }
+
+        public void Write(string value) => sb.Append(value);
+
+        public void Write(ReadOnlySpan<char> value) => sb.Append(value);
+    }
+
+    internal struct TextWriterOutput : ITemplateOutput
+    {
+        private readonly TextWriter writer;
+
+        public TextWriterOutput(TextWriter writer)
+        {
+            this.writer = writer;
+        }
+
+        public void Write(string value) => writer.Write(value);
+
+        public void Write(ReadOnlySpan<char> value) => writer.Write(value);
+    }
 
     internal class Parser
     {
-        // Data for each node type, use Node.DataIdx to access from node;
-        internal List<RootData> allRoots;
-        internal List<IfData> allIfs;
-        internal List<string> allIdents;
-        internal List<DefineData> allDefines;
-        internal List<Nodes> allChildren;
-        internal List<TemplateData> allTemplateCalls;
-        internal List<RangeData> allRanges;
-        internal List<WithData> allWiths;
-        internal List<BlockData> allBlocks;
-        internal List<string> allHtml;
+        // Builder-side AST storage (mutated only under parseLock)
+        private readonly object parseLock = new object();
+        private List<RootData> allRoots;
+        private List<IfData> allIfs;
+        private List<AccessPath> allIdents;
+        private List<DefineData> allDefines;
+        private List<Nodes> allChildren;
+        private List<TemplateData> allTemplateCalls;
+        private List<RangeData> allRanges;
+        private List<WithData> allWiths;
+        private List<BlockData> allBlocks;
+        private List<string> allHtml;
+        private List<FuncCallData> allFuncCalls;
+        private Dictionary<string, int> templateLookup;
 
-        // Shared by concurrent Eval calls
-        internal ConcurrentDictionary<(Type, string), Func<object, object>> accessors;
+        // Immutable published snapshot read lock-free by concurrent Execute calls
+        private volatile CompiledState compiledState;
 
+        // Shared by concurrent Eval calls; null value caches a known-missing member/path
+        internal ConcurrentDictionary<(Type, string, bool), Func<object, object>> accessors;
+
+        private static readonly Func<object, object> IdentityAccessor = x => x;
+
+        private static readonly MethodInfo ResolveDynamicMethod =
+            typeof(Parser).GetMethod(nameof(ResolveDynamic), BindingFlags.Instance | BindingFlags.NonPublic);
+
+        private static readonly MethodInfo TryGetDictValueMethod =
+            typeof(Parser).GetMethod(nameof(TryGetDictValue), BindingFlags.Static | BindingFlags.NonPublic);
+
+        private static readonly MethodInfo TryGetReadOnlyDictValueMethod =
+            typeof(Parser).GetMethod(nameof(TryGetReadOnlyDictValue), BindingFlags.Static | BindingFlags.NonPublic);
+
+        private static readonly MethodInfo TryGetNonGenericDictValueMethod =
+            typeof(Parser).GetMethod(nameof(TryGetNonGenericDictValue), BindingFlags.Static | BindingFlags.NonPublic);
+
+        private static readonly MethodInfo GetArrayElementMethod =
+            typeof(Parser).GetMethod(nameof(GetArrayElement), BindingFlags.Static | BindingFlags.NonPublic);
+
+        private static readonly MethodInfo GetReadOnlyListElementMethod =
+            typeof(Parser).GetMethod(nameof(GetReadOnlyListElement), BindingFlags.Static | BindingFlags.NonPublic);
+
+        private static readonly MethodInfo GetListElementMethod =
+            typeof(Parser).GetMethod(nameof(GetListElement), BindingFlags.Static | BindingFlags.NonPublic);
+
+        private static readonly MethodInfo GetNonGenericListElementMethod =
+            typeof(Parser).GetMethod(nameof(GetNonGenericListElement), BindingFlags.Static | BindingFlags.NonPublic);
+
+        private static readonly MethodInfo ThrowIndexOutOfRangeMethod =
+            typeof(Parser).GetMethod(nameof(ThrowIndexOutOfRange), BindingFlags.Static | BindingFlags.NonPublic);
+
+        private readonly bool autoEscapeHtml;
+        private readonly int maxParseDepth;
+        private readonly int maxExecutionDepth;
+        private readonly IFormatProvider formatProvider;
+        private readonly Dictionary<string, Func<object[], object>> funcs;
+
+        // Transient per-parse state (used only under parseLock)
         private List<Token> tokens;
         private int pos;
         private Lexer lexer;
-
+        private int parseDepth;
         private string rootName;
 
-#pragma warning disable 8618
-        public Parser()
+        public Parser(
+            bool autoEscapeHtml = false,
+            int maxParseDepth = TemplateOptions.DefaultMaxParseDepth,
+            int maxExecutionDepth = TemplateOptions.DefaultMaxExecutionDepth,
+            IFormatProvider formatProvider = null,
+            Dictionary<string, Func<object[], object>> funcs = null)
         {
+            this.autoEscapeHtml = autoEscapeHtml;
+            this.maxParseDepth = maxParseDepth;
+            this.maxExecutionDepth = maxExecutionDepth;
+            this.formatProvider = formatProvider ?? CultureInfo.InvariantCulture;
+            this.funcs = funcs;
             InitializeState();
-        }
-
-        internal void Parse(Lexer lex, string rootName)
-        {
-            this.rootName = rootName;
-            pos = tokens.Count;
-            lexer = lex;
-            tokens.AddRange(lex.Lex());
-
-            // Only this parse's tokens: earlier ones belong to another lexer
-            var lexingErrors = tokens.Skip(pos).Where(x => x.Kind == TokenKind.Error).ToList();
-            if (lexingErrors.Count > 0)
-            {
-                var errorBuilder = new StringBuilder();
-                errorBuilder.AppendLine($"Syntax errors in {rootName}:");
-                foreach (var errorToken in lexingErrors)
-                {
-                    errorBuilder.AppendLine(lexer.GetErrorData(errorToken.DataIdx));
-                }
-                throw new ArgumentException(errorBuilder.ToString());
-            }
-
-            var tree = CreateRootNode(rootName);
-            tree.Kind = NodeKind.Root;
-            ParseTemplate(tree);
         }
 
         private void InitializeState()
         {
             pos = 0;
-            tokens = new List<Token>();
+            parseDepth = 0;
+            tokens = null;
             allIfs = new List<IfData>();
-            allIdents = new List<string>();
+            allIdents = new List<AccessPath>();
             allDefines = new List<DefineData>();
             allChildren = new List<Nodes>();
             allTemplateCalls = new List<TemplateData>();
@@ -79,84 +142,248 @@ namespace GosharpTemplate
             allWiths = new List<WithData>();
             allBlocks = new List<BlockData>();
             allHtml = new List<string>();
+            allFuncCalls = new List<FuncCallData>();
             allRoots = new List<RootData>();
+            templateLookup = new Dictionary<string, int>(StringComparer.Ordinal);
 
-            accessors = new ConcurrentDictionary<(Type, string), Func<object, object>>();
+            accessors = new ConcurrentDictionary<(Type, string, bool), Func<object, object>>();
 
-            allIdents.Add(".");
+            allIdents.Add(AccessPath.Root);
+            PublishCompiledState();
         }
 
-        private string ErrorMessage(string message)
+        private ParserSnapshot TakeSnapshot()
         {
-            return ErrorMessageAt(pos, message);
+            return new ParserSnapshot(
+                allRoots.Count,
+                allIfs.Count,
+                allIdents.Count,
+                allDefines.Count,
+                allChildren.Count,
+                allTemplateCalls.Count,
+                allRanges.Count,
+                allWiths.Count,
+                allBlocks.Count,
+                allHtml.Count,
+                allFuncCalls.Count,
+                new Dictionary<string, int>(templateLookup, StringComparer.Ordinal));
         }
 
-        private string ErrorMessageAt(int pos, string message)
+        private void Restore(ParserSnapshot snapshot)
+        {
+            Truncate(allRoots, snapshot.RootsCount);
+            Truncate(allIfs, snapshot.IfsCount);
+            Truncate(allIdents, snapshot.IdentsCount);
+            Truncate(allDefines, snapshot.DefinesCount);
+            Truncate(allChildren, snapshot.ChildrenCount);
+            Truncate(allTemplateCalls, snapshot.TemplateCallsCount);
+            Truncate(allRanges, snapshot.RangesCount);
+            Truncate(allWiths, snapshot.WithsCount);
+            Truncate(allBlocks, snapshot.BlocksCount);
+            Truncate(allHtml, snapshot.HtmlCount);
+            Truncate(allFuncCalls, snapshot.FuncCallsCount);
+            templateLookup = snapshot.TemplateLookup;
+        }
+
+        private static void Truncate<T>(List<T> list, int count)
+        {
+            if (list.Count > count)
+            {
+                list.RemoveRange(count, list.Count - count);
+            }
+        }
+
+        private void PublishCompiledState()
+        {
+            var frozenChildren = new Node[allChildren.Count][];
+            for (var i = 0; i < allChildren.Count; i++)
+            {
+                frozenChildren[i] = allChildren[i].ToArray();
+            }
+
+            compiledState = new CompiledState(
+                allIfs.ToArray(),
+                allIdents.ToArray(),
+                frozenChildren,
+                allTemplateCalls.ToArray(),
+                allRanges.ToArray(),
+                allWiths.ToArray(),
+                allBlocks.ToArray(),
+                allHtml.ToArray(),
+                allFuncCalls.ToArray(),
+                new Dictionary<string, int>(templateLookup, StringComparer.Ordinal));
+        }
+
+        internal void Parse(Lexer lex, string rootName)
+        {
+            lock (parseLock)
+            {
+                var snapshot = TakeSnapshot();
+                try
+                {
+                    ParseCore(lex, rootName);
+                    PublishCompiledState();
+                }
+                catch
+                {
+                    Restore(snapshot);
+                    throw;
+                }
+            }
+        }
+
+        internal void ParseBatch(string[] fileNames, string[] fileContents)
+        {
+            lock (parseLock)
+            {
+                var snapshot = TakeSnapshot();
+                try
+                {
+                    for (var i = 0; i < fileContents.Length; i++)
+                    {
+                        var lex = new Lexer(ref fileContents[i]);
+                        ParseCore(lex, fileNames[i]);
+                    }
+                    PublishCompiledState();
+                }
+                catch
+                {
+                    Restore(snapshot);
+                    throw;
+                }
+            }
+        }
+
+        private void ParseCore(Lexer lex, string name)
+        {
+            rootName = name;
+            pos = 0;
+            parseDepth = 0;
+            lexer = lex;
+            tokens = lex.Lex();
+
+            try
+            {
+                var lexingErrors = tokens.Where(x => x.Kind == TokenKind.Error).ToList();
+                if (lexingErrors.Count > 0)
+                {
+                    var firstError = lexingErrors[0];
+                    var line = lexer.GetLine(firstError.Start);
+                    var col = lexer.GetColumn(firstError.Start);
+                    var errorBuilder = new StringBuilder();
+                    errorBuilder.AppendLine($"Syntax errors in {rootName}:");
+                    foreach (var errorToken in lexingErrors)
+                    {
+                        errorBuilder.AppendLine(lexer.GetErrorData(errorToken.DataIdx));
+                    }
+                    throw new TemplateParseException(errorBuilder.ToString(), rootName, line, col);
+                }
+
+                var tree = CreateRootNode(rootName);
+                tree.Kind = NodeKind.Root;
+                ParseTemplate(tree);
+            }
+            finally
+            {
+                tokens = null;
+                lexer = null;
+                pos = 0;
+                parseDepth = 0;
+            }
+        }
+
+        private TemplateParseException ParseError(string message)
+        {
+            return ParseErrorAt(pos, message);
+        }
+
+        private TemplateParseException ParseErrorAt(int tokenPos, string message)
         {
             var sb = new StringBuilder();
-            var token = tokens[pos];
+            if (tokens == null || tokens.Count == 0 || lexer == null)
+            {
+                sb.AppendLine($"Error in '{rootName}': ");
+                sb.AppendLine(message);
+                return new TemplateParseException(sb.ToString(), rootName);
+            }
+            var clampedPos = tokenPos < 0 ? 0 : (tokenPos >= tokens.Count ? tokens.Count - 1 : tokenPos);
+            var token = tokens[clampedPos];
             var line = lexer.GetLine(token.Start);
             var col = lexer.GetColumn(token.Start);
-            var col2 = col + System.Math.Abs(token.Length - 1);
+            var col2 = token.Length > 0 ? col + token.Length - 1 : col;
             sb.AppendLine($"Error in '{rootName}' at {line} {col}-{col2} '{lexer.GetText(token)}': ");
             sb.AppendLine(message);
-            return sb.ToString();
+            return new TemplateParseException(sb.ToString(), rootName, line, col);
         }
 
         private void ParseTemplate(Node rootNode)
         {
-            var childrenIdx = rootNode.Kind switch
-            {
-                NodeKind.Root => allRoots[rootNode.DataIdx].ChildrenIdx,
-                NodeKind.Define => allDefines[rootNode.DataIdx].ChildrenIdx,
-                NodeKind.Block => allBlocks[rootNode.DataIdx].ChildrenIdx,
-                NodeKind.Range => allRanges[rootNode.DataIdx].ChildrenIdx,
-                NodeKind.If => allIfs[rootNode.DataIdx].ChildrenIdxTrue,
-                NodeKind.With => allWiths[rootNode.DataIdx].ChildrenIdxTrue,
-                _ => -1
-            };
-            Debug.Assert(childrenIdx >= 0, ErrorMessage($"{rootNode.Kind}, cant have children"));
             var isRoot = rootNode.Kind == NodeKind.Root;
-            var canElse = rootNode.Kind == NodeKind.If || rootNode.Kind == NodeKind.With;
-
-            for (int i = 0; i < tokens.Count; i++)
+            if (!isRoot)
             {
-                switch (Nth(0))
+                parseDepth++;
+                if (parseDepth > maxParseDepth)
+                    throw ParseErrorAt(rootNode.TokenIdx,
+                        $"maximum nesting depth ({maxParseDepth}) exceeded");
+            }
+
+            try
+            {
+                var childrenIdx = rootNode.Kind switch
                 {
-                    case TokenKind.Html:
-                        allChildren[childrenIdx]
-                            .Add(CreateHtmlNode());
-                        Advance();
-                        break;
-                    case TokenKind.OpenBraceDouble:
-                        var node = ParseExpression();
-                        if (node.Kind == NodeKind.End)
-                        {
-                            if (isRoot)
-                                throw new Exception(ErrorMessageAt(node.TokenIdx, "unexpected {{end}}"));
-                            return;
-                        }
-                        if (node.Kind == NodeKind.Else)
-                        {
-                            // Else switches If/With to its false children, once
-                            if (!canElse)
-                                throw new Exception(ErrorMessageAt(node.TokenIdx,
-                                    $"unexpected {{{{else}}}} in {rootNode.Kind}"));
-                            canElse = false;
-                            childrenIdx++;
+                    NodeKind.Root => allRoots[rootNode.DataIdx].ChildrenIdx,
+                    NodeKind.Define => allDefines[rootNode.DataIdx].ChildrenIdx,
+                    NodeKind.Block => allBlocks[rootNode.DataIdx].ChildrenIdx,
+                    NodeKind.Range => allRanges[rootNode.DataIdx].ChildrenIdx,
+                    NodeKind.If => allIfs[rootNode.DataIdx].ChildrenIdxTrue,
+                    NodeKind.With => allWiths[rootNode.DataIdx].ChildrenIdxTrue,
+                    _ => -1
+                };
+                Debug.Assert(childrenIdx >= 0, $"{rootNode.Kind} cannot have children");
+                var canElse = rootNode.Kind == NodeKind.If || rootNode.Kind == NodeKind.With;
+
+                for (int i = 0; i < tokens.Count; i++)
+                {
+                    switch (Nth(0))
+                    {
+                        case TokenKind.Html:
+                            allChildren[childrenIdx].Add(CreateHtmlNode());
+                            Advance();
                             break;
-                        }
-                        allChildren[childrenIdx].Add(node);
-                        break;
-                    case TokenKind.Eof:
-                        if (!isRoot)
-                            throw new Exception(ErrorMessageAt(rootNode.TokenIdx,
-                                $"missing {{{{end}}}} for {rootNode.Kind}"));
-                        return;
-                    default:
-                        throw new Exception(
-                            ErrorMessage($"Unexpedted token {Nth(0)}, expected Html or '{{'"));
+                        case TokenKind.OpenBraceDouble:
+                            var node = ParseExpression();
+                            if (node.Kind == NodeKind.End)
+                            {
+                                if (isRoot)
+                                    throw ParseErrorAt(node.TokenIdx, "unexpected {{end}}");
+                                return;
+                            }
+                            if (node.Kind == NodeKind.Else)
+                            {
+                                // Else switches If/With to its false children, once
+                                if (!canElse)
+                                    throw ParseErrorAt(node.TokenIdx,
+                                        $"unexpected {{{{else}}}} in {rootNode.Kind}");
+                                canElse = false;
+                                childrenIdx++;
+                                break;
+                            }
+                            allChildren[childrenIdx].Add(node);
+                            break;
+                        case TokenKind.Eof:
+                            if (!isRoot)
+                                throw ParseErrorAt(rootNode.TokenIdx,
+                                    $"missing {{{{end}}}} for {rootNode.Kind}");
+                            return;
+                        default:
+                            throw ParseError($"Unexpected token {Nth(0)}, expected Html or '{{{{'");
+                    }
                 }
+            }
+            finally
+            {
+                if (!isRoot)
+                    parseDepth--;
             }
         }
 
@@ -190,17 +417,99 @@ namespace GosharpTemplate
                     Eat(TokenKind.Dash);
                     Expect(TokenKind.ClosingBraceDouble);
                     return identNode;
+                case TokenKind.Ident:
+                    var funcStart = pos;
+                    var funcIdx = ParseFuncCall();
+                    Eat(TokenKind.Dash);
+                    Expect(TokenKind.ClosingBraceDouble);
+                    return new Node(funcStart, funcIdx, NodeKind.FuncExpression);
                 default:
-                    throw new Exception(ErrorMessage($"not a valid expression"));
+                    throw ParseError("not a valid expression");
             }
+        }
+
+        private ExprRef ParseValueExpr()
+        {
+            if (At(TokenKind.Dot))
+                return ExprRef.ForPath(ParseIdent().DataIdx);
+            if (At(TokenKind.Ident))
+                return ExprRef.ForFuncCall(ParseFuncCall());
+            throw ParseError("expected '.' or function name");
+        }
+
+        private int ParseFuncCall()
+        {
+            var funcPos = pos;
+            var nameToken = ExpectToken(TokenKind.Ident);
+            var funcName = lexer.GetText(nameToken);
+            if (funcs == null || !funcs.ContainsKey(funcName))
+                throw ParseErrorAt(funcPos, $"function '{funcName}' is not defined");
+
+            var args = new List<FuncArg>();
+            while (!At(TokenKind.Dash) && !At(TokenKind.ClosingBraceDouble) && !At(TokenKind.Eof))
+            {
+                switch (Nth(0))
+                {
+                    case TokenKind.Dot:
+                        args.Add(FuncArg.ForPath(ParseIdent().DataIdx));
+                        break;
+                    case TokenKind.String:
+                        var strToken = ExpectToken(TokenKind.String);
+                        args.Add(FuncArg.ForLiteral(lexer.GetTextFromStringToken(strToken)));
+                        break;
+                    case TokenKind.Number:
+                        var numPos = pos;
+                        var numToken = ExpectToken(TokenKind.Number);
+                        var numText = lexer.GetText(numToken);
+                        if (int.TryParse(numText, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var intVal))
+                        {
+                            args.Add(FuncArg.ForLiteral(intVal));
+                        }
+                        else if (long.TryParse(numText, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var longVal))
+                        {
+                            args.Add(FuncArg.ForLiteral(longVal));
+                        }
+                        else
+                        {
+                            throw ParseErrorAt(numPos, $"'{numText}' is not a valid integer literal");
+                        }
+                        break;
+                    case TokenKind.Float:
+                        var fltPos = pos;
+                        var fltToken = ExpectToken(TokenKind.Float);
+                        var fltText = lexer.GetText(fltToken);
+                        if (!double.TryParse(fltText, NumberStyles.Float, CultureInfo.InvariantCulture, out var dblVal))
+                            throw ParseErrorAt(fltPos, $"'{fltText}' is not a valid floating-point literal");
+                        args.Add(FuncArg.ForLiteral(dblVal));
+                        break;
+                    case TokenKind.KeywordTrue:
+                        Advance();
+                        args.Add(FuncArg.ForLiteral(true));
+                        break;
+                    case TokenKind.KeywordFalse:
+                        Advance();
+                        args.Add(FuncArg.ForLiteral(false));
+                        break;
+                    case TokenKind.KeywordNull:
+                        Advance();
+                        args.Add(FuncArg.ForLiteral(null));
+                        break;
+                    default:
+                        throw ParseError($"unexpected token '{Nth(0)}' in arguments to function '{funcName}'");
+                }
+            }
+
+            var dataIdx = allFuncCalls.Count;
+            allFuncCalls.Add(new FuncCallData(funcName, args.ToArray()));
+            return dataIdx;
         }
 
         private Node ParseIf()
         {
             var start = pos;
             Expect(TokenKind.KeywordIf);
-            var identIdx = ParseIdent().DataIdx;
-            var node = CreateIfNode(start, identIdx);
+            var expr = ParseValueExpr();
+            var node = CreateIfNode(start, expr);
             Eat(TokenKind.Dash);
             Expect(TokenKind.ClosingBraceDouble);
             ParseTemplate(node);
@@ -211,8 +520,8 @@ namespace GosharpTemplate
         {
             var start = pos;
             Expect(TokenKind.KeywordRange);
-            var identIdx = ParseIdent().DataIdx;
-            var node = CreateRangeNode(start, identIdx);
+            var expr = ParseValueExpr();
+            var node = CreateRangeNode(start, expr);
             Eat(TokenKind.Dash);
             Expect(TokenKind.ClosingBraceDouble);
             ParseTemplate(node);
@@ -223,25 +532,26 @@ namespace GosharpTemplate
         {
             var start = pos;
             Expect(TokenKind.KeywordWith);
-            var identIdx = ParseIdent().DataIdx;
-            var node = CreateWithNode(start, identIdx);
+            var expr = ParseValueExpr();
+            var node = CreateWithNode(start, expr);
             Eat(TokenKind.Dash);
             Expect(TokenKind.ClosingBraceDouble);
             ParseTemplate(node);
             return node;
         }
+
         private Node ParseTemplateCall()
         {
             var start = pos;
             Expect(TokenKind.KeywordTemplate);
-            var stringToken = expectToken(TokenKind.String);
-            // -1: no pipeline, the template gets null
-            var identIdx = -1;
-            if (Nth(0) == TokenKind.Dot)
+            var stringToken = ExpectToken(TokenKind.String);
+            // None: no pipeline, the template gets null
+            var expr = ExprRef.None;
+            if (At(TokenKind.Dot) || At(TokenKind.Ident))
             {
-                identIdx = ParseIdent().DataIdx;
+                expr = ParseValueExpr();
             }
-            var node = CreateTemplateNode(lexer.GetTextFromStringToken(stringToken), start, identIdx);
+            var node = CreateTemplateNode(lexer.GetTextFromStringToken(stringToken), start, expr);
             Eat(TokenKind.Dash);
             Expect(TokenKind.ClosingBraceDouble);
             return node;
@@ -251,13 +561,13 @@ namespace GosharpTemplate
         {
             var start = pos;
             Expect(TokenKind.KeywordBlock);
-            var stringToken = expectToken(TokenKind.String);
-            var identIdx = 0;
-            if (Nth(0) == TokenKind.Dot)
+            var stringToken = ExpectToken(TokenKind.String);
+            var expr = ExprRef.ForPath(0);
+            if (At(TokenKind.Dot) || At(TokenKind.Ident))
             {
-                identIdx = ParseIdent().DataIdx;
+                expr = ParseValueExpr();
             }
-            var node = CreateBlockNode(lexer.GetTextFromStringToken(stringToken), identIdx, start);
+            var node = CreateBlockNode(lexer.GetTextFromStringToken(stringToken), expr, start);
             Eat(TokenKind.Dash);
             Expect(TokenKind.ClosingBraceDouble);
             ParseTemplate(node);
@@ -268,7 +578,7 @@ namespace GosharpTemplate
         {
             var start = pos;
             Expect(TokenKind.KeywordDefine);
-            var stringToken = expectToken(TokenKind.String);
+            var stringToken = ExpectToken(TokenKind.String);
             Eat(TokenKind.Dash);
             Expect(TokenKind.ClosingBraceDouble);
             var node = CreateDefineNode(lexer.GetTextFromStringToken(stringToken), start);
@@ -276,30 +586,102 @@ namespace GosharpTemplate
             return node;
         }
 
+        private static bool IsFieldNameToken(TokenKind kind)
+        {
+            switch (kind)
+            {
+                case TokenKind.Ident:
+                case TokenKind.KeywordDefine:
+                case TokenKind.KeywordBlock:
+                case TokenKind.KeywordWith:
+                case TokenKind.KeywordIf:
+                case TokenKind.KeywordElse:
+                case TokenKind.KeywordTemplate:
+                case TokenKind.KeywordEnd:
+                case TokenKind.KeywordRange:
+                case TokenKind.KeywordTrue:
+                case TokenKind.KeywordFalse:
+                case TokenKind.KeywordNull:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private bool IsNextTokenAdjacent(int previousEnd)
+        {
+            return pos < tokens.Count && tokens[pos].Start == previousEnd;
+        }
+
         private Node ParseIdent()
         {
-            Expect(TokenKind.Dot);
-            var node = CreateIdentNode();
+            var startPos = pos;
+            var dotToken = ExpectToken(TokenKind.Dot);
+            var prevEnd = dotToken.Start + dotToken.Length;
+            var segments = new List<PathSegment>();
             var sb = new StringBuilder();
-            sb.Append(".");
-            while (!At(TokenKind.ClosingBraceDouble))
+            sb.Append('.');
+
+            void ParseIndexSuffixes()
             {
-                switch (Nth(0))
+                while (At(TokenKind.OpenBracket) && IsNextTokenAdjacent(prevEnd))
                 {
-                    case TokenKind.Dash:
-                        break;
-                    case TokenKind.Dot:
-                        sb.Append(".");
-                        break;
-                    case TokenKind.Ident:
-                        sb.Append(lexer.GetText(tokens[pos]));
-                        break;
-                    default:
-                        throw new Exception(ErrorMessage($"Expected '.', identifier or '}}'"));
+                    Advance(); // '['
+                    var indexPos = pos;
+                    if (!At(TokenKind.Number))
+                    {
+                        throw ParseErrorAt(indexPos, "expected non-negative integer index inside '[...]'");
+                    }
+                    var numToken = ExpectToken(TokenKind.Number);
+                    var indexText = lexer.GetText(numToken);
+                    if (!int.TryParse(indexText, NumberStyles.None, CultureInfo.InvariantCulture, out var index))
+                    {
+                        throw ParseErrorAt(indexPos, $"'{indexText}' is not a valid index");
+                    }
+                    var closeToken = ExpectToken(TokenKind.CloseBracket);
+                    prevEnd = closeToken.Start + closeToken.Length;
+                    segments.Add(PathSegment.ForIndex(index));
+                    sb.Append('[').Append(indexText).Append(']');
                 }
-                Advance();
             }
-            allIdents[node.DataIdx] = sb.ToString();
+
+            if (At(TokenKind.OpenBracket) && IsNextTokenAdjacent(prevEnd))
+            {
+                ParseIndexSuffixes();
+            }
+            else if (IsFieldNameToken(Nth(0)) && IsNextTokenAdjacent(prevEnd))
+            {
+                var fieldToken = tokens[pos];
+                var fieldName = lexer.GetText(fieldToken);
+                Advance();
+                prevEnd = fieldToken.Start + fieldToken.Length;
+                segments.Add(PathSegment.ForMember(fieldName));
+                sb.Append(fieldName);
+                ParseIndexSuffixes();
+            }
+            else if (At(TokenKind.Dot) && IsNextTokenAdjacent(prevEnd))
+            {
+                throw ParseError("unexpected '.' in identifier");
+            }
+
+            while (At(TokenKind.Dot) && IsNextTokenAdjacent(prevEnd))
+            {
+                var sepToken = ExpectToken(TokenKind.Dot);
+                prevEnd = sepToken.Start + sepToken.Length;
+                if (!IsFieldNameToken(Nth(0)) || !IsNextTokenAdjacent(prevEnd))
+                {
+                    throw ParseError("expected identifier after '.'");
+                }
+                var fieldToken = tokens[pos];
+                var fieldName = lexer.GetText(fieldToken);
+                Advance();
+                prevEnd = fieldToken.Start + fieldToken.Length;
+                segments.Add(PathSegment.ForMember(fieldName));
+                sb.Append('.').Append(fieldName);
+                ParseIndexSuffixes();
+            }
+
+            var node = CreateIdentNode(startPos, new AccessPath(sb.ToString(), segments.ToArray()));
             return node;
         }
 
@@ -332,7 +714,6 @@ namespace GosharpTemplate
 
         private void Advance()
         {
-            //lexer.PrintToken(tokens[pos]);
             Debug.Assert(!Eof());
             pos += 1;
         }
@@ -360,10 +741,7 @@ namespace GosharpTemplate
                 Advance();
                 return true;
             }
-            else
-            {
-                return false;
-            }
+            return false;
         }
 
         private void Expect(TokenKind kind)
@@ -372,18 +750,17 @@ namespace GosharpTemplate
             {
                 return;
             }
-            throw new Exception(ErrorMessage($"expected '{kind}' got '{Nth(0)}'"));
+            throw ParseError($"expected '{kind}' got '{Nth(0)}'");
         }
 
-        private Token expectToken(TokenKind kind)
+        private Token ExpectToken(TokenKind kind)
         {
             if (Eat(kind))
             {
                 return tokens[pos - 1];
             }
-            throw new Exception(ErrorMessage($"expected '{kind}' got '{Nth(0)}'"));
+            throw ParseError($"expected '{kind}' got '{Nth(0)}'");
         }
-
 
         private Node CreateHtmlNode()
         {
@@ -402,7 +779,6 @@ namespace GosharpTemplate
             };
         }
 
-
         private Node CreateRootNode(string name)
         {
             var childrenIdx = allChildren.Count;
@@ -414,33 +790,33 @@ namespace GosharpTemplate
             };
             var dataIdx = allRoots.Count;
             allRoots.Add(rootData);
-            var node = new Node
+            templateLookup[name] = childrenIdx;
+            return new Node
             {
                 Kind = NodeKind.Root,
                 TokenIdx = -1,
                 DataIdx = dataIdx,
             };
-            return node;
         }
 
-        private Node CreateBlockNode(string name, int dataIdentIdx, int pos)
+        private Node CreateBlockNode(string name, ExprRef dataExpr, int tokenPos)
         {
             var childrenIdx = allChildren.Count;
             allChildren.Add(new Nodes());
 
-            var blockData = new BlockData(name, dataIdentIdx, childrenIdx);
+            var blockData = new BlockData(name, dataExpr, childrenIdx);
             var dataIdx = allBlocks.Count;
             allBlocks.Add(blockData);
-            var node = new Node
+            templateLookup[name] = childrenIdx;
+            return new Node
             {
                 Kind = NodeKind.Block,
-                TokenIdx = pos,
+                TokenIdx = tokenPos,
                 DataIdx = dataIdx,
             };
-            return node;
         }
 
-        private Node CreateDefineNode(string name, int pos)
+        private Node CreateDefineNode(string name, int tokenPos)
         {
             var childrenIdx = allChildren.Count;
             allChildren.Add(new Nodes());
@@ -448,57 +824,55 @@ namespace GosharpTemplate
             var defineData = new DefineData(name, childrenIdx);
             var dataIdx = allDefines.Count;
             allDefines.Add(defineData);
-            var node = new Node
+            templateLookup[name] = childrenIdx;
+            return new Node
             {
                 Kind = NodeKind.Define,
-                TokenIdx = pos,
+                TokenIdx = tokenPos,
                 DataIdx = dataIdx,
             };
-            return node;
         }
 
-        private Node CreateNodeAt(int pos, NodeKind kind)
+        private Node CreateNodeAt(int tokenPos, NodeKind kind)
         {
             return new Node
             {
                 Kind = kind,
-                TokenIdx = pos,
+                TokenIdx = tokenPos,
                 DataIdx = -1,
             };
         }
 
-        private Node CreateIdentNode()
+        private Node CreateIdentNode(int tokenPos, AccessPath path)
         {
             var dataIdx = allIdents.Count;
-            allIdents.Add("");
-            var node = new Node
+            allIdents.Add(path);
+            return new Node
             {
                 Kind = NodeKind.Ident,
-                TokenIdx = pos,
+                TokenIdx = tokenPos,
                 DataIdx = dataIdx
             };
-            return node;
         }
 
-        private Node CreateTemplateNode(string name, int pos, int identIdx)
+        private Node CreateTemplateNode(string name, int tokenPos, ExprRef expr)
         {
             var templateData = new TemplateData
             {
                 Name = name,
-                IdentIdx = identIdx
+                Expr = expr
             };
             var dataIdx = allTemplateCalls.Count;
             allTemplateCalls.Add(templateData);
-            var node = new Node
+            return new Node
             {
                 Kind = NodeKind.Template,
-                TokenIdx = pos,
+                TokenIdx = tokenPos,
                 DataIdx = dataIdx
             };
-            return node;
         }
 
-        private Node CreateWithNode(int pos, int identIdx)
+        private Node CreateWithNode(int tokenPos, ExprRef expr)
         {
             var childrenIdx = allChildren.Count;
             allChildren.Add(new Nodes());
@@ -506,20 +880,20 @@ namespace GosharpTemplate
             var dataIdx = allWiths.Count;
             var withData = new WithData
             {
-                IdentIdx = identIdx,
+                Expr = expr,
                 ChildrenIdxTrue = childrenIdx,
                 ChildrenIdxFalse = childrenIdx + 1
             };
             allWiths.Add(withData);
-            var node = new Node
+            return new Node
             {
                 Kind = NodeKind.With,
-                TokenIdx = pos,
+                TokenIdx = tokenPos,
                 DataIdx = dataIdx
             };
-            return node;
         }
-        private Node CreateRangeNode(int pos, int identIdx)
+
+        private Node CreateRangeNode(int tokenPos, ExprRef expr)
         {
             var childrenIdx = allChildren.Count;
             allChildren.Add(new Nodes());
@@ -527,21 +901,20 @@ namespace GosharpTemplate
             var dataIdx = allRanges.Count;
             var rangeData = new RangeData
             {
-                IdentIdx = identIdx,
+                Expr = expr,
                 ChildrenIdx = childrenIdx
             };
             allRanges.Add(rangeData);
 
-            var node = new Node
+            return new Node
             {
                 Kind = NodeKind.Range,
-                TokenIdx = pos,
+                TokenIdx = tokenPos,
                 DataIdx = dataIdx
             };
-            return node;
         }
 
-        private Node CreateIfNode(int pos, int identIdx)
+        private Node CreateIfNode(int tokenPos, ExprRef expr)
         {
             var childrenTrue = new Nodes();
             var childrenFalse = new Nodes();
@@ -551,154 +924,376 @@ namespace GosharpTemplate
 
             var ifData = new IfData
             {
-                IdentIdx = identIdx,
+                Expr = expr,
                 ChildrenIdxTrue = childrenIdx,
                 ChildrenIdxFalse = childrenIdx + 1
             };
             var dataIdx = allIfs.Count;
             allIfs.Add(ifData);
 
-            var node = new Node
+            return new Node
             {
                 Kind = NodeKind.If,
-                TokenIdx = pos,
+                TokenIdx = tokenPos,
                 DataIdx = dataIdx
             };
-            return node;
         }
 
-        internal void Eval(Nodes rootNodes, object rootData, StringBuilder sb)
+        internal void Execute<TOutput>(string name, object data, ref TOutput output)
+            where TOutput : struct, ITemplateOutput
         {
-            // Local per call so concurrent executions don't share traversal state
-            var stack = new Stack<(Node, object)>(100);
-            for (var i = rootNodes.Count - 1; i >= 0; i--)
+            var state = compiledState;
+            var childrenIdx = FindTemplateChildrenIdx(state, name);
+            Eval(state, name, state.AllChildren[childrenIdx], data, ref output);
+        }
+
+        private void Eval<TOutput>(CompiledState state, string entryTemplateName, Node[] rootNodes, object rootData, ref TOutput output)
+            where TOutput : struct, ITemplateOutput
+        {
+            // Local per call so concurrent executions share no traversal state
+            var stack = new Stack<(Node, object)>(64);
+            Stack<RangeState> rangeStack = null;
+            var callDepth = 0;
+            var currentTemplate = entryTemplateName;
+
+            for (var i = rootNodes.Length - 1; i >= 0; i--)
             {
                 stack.Push((rootNodes[i], rootData));
             }
-            while (stack.Count > 0)
+
+            try
             {
-                var (node, data) = stack.Pop();
-                switch (node.Kind)
+                while (stack.Count > 0)
                 {
-                    case NodeKind.Comment:
-                        continue;
-                    case NodeKind.Expression:
-                        {
-                            var ident = allIdents[node.DataIdx];
-                            var accessor = GetDataAccessorFunction(data, ident);
-                            var text = accessor.Invoke(data)?.ToString() ?? "";
-                            sb.Append(text);
-                        }
-                        break;
-                    case NodeKind.Html:
-                        {
-                            var nodeData = allHtml[node.DataIdx];
-                            sb.Append(nodeData);
-                        }
-                        break;
-                    case NodeKind.If:
-                        {
-                            var ifData = allIfs[node.DataIdx];
-                            var ident = allIdents[ifData.IdentIdx];
-                            var ifAccessor = GetDataAccessorFunction(data, ident);
-                            var ifVariable = ifAccessor.Invoke(data);
-                            var children = IsTrue(ifVariable) ?
-                                allChildren[ifData.ChildrenIdxTrue]
-                                : allChildren[ifData.ChildrenIdxFalse];
-                            for (var i = children.Count - 1; i >= 0; i--)
+                    var (node, data) = stack.Pop();
+                    switch (node.Kind)
+                    {
+                        case NodeKind.Return:
+                            callDepth--;
+                            currentTemplate = (string)data;
+                            continue;
+                        case NodeKind.RangeNext:
                             {
-                                stack.Push((children[i], data));
-                            }
-                        }
-                        break;
-                    case NodeKind.With:
-                        {
-                            var withData = allWiths[node.DataIdx];
-                            var ident = allIdents[withData.IdentIdx];
-                            var hasData = false;
-                            object withVariable = null;
-                            hasData = TryGetDataAccessorFunction(data, ident, out Func<object,object> withAccessor);
-                            if (hasData)
-                                withVariable = withAccessor.Invoke(data);
-                            hasData = IsTrue(withVariable);
-                            var children = hasData ?
-                                allChildren[withData.ChildrenIdxTrue]
-                                : allChildren[withData.ChildrenIdxFalse];
-                            for (var i = children.Count - 1; i >= 0; i--)
-                            {
-                                stack.Push((children[i], hasData ? withVariable : data));
-                            }
-                        }
-                        break;
-                    case NodeKind.Range:
-                        {
-                            var rangeData = allRanges[node.DataIdx];
-                            var ident = allIdents[rangeData.IdentIdx];
-                            var rangeAccessor = GetDataAccessorFunction(data, ident);
-                            var rangeVariable = rangeAccessor.Invoke(data);
-                            // null ranges over nothing
-                            if (rangeVariable == null) break;
-                            if (!(rangeVariable is IEnumerable rangeItems))
-                                throw new ArgumentException(
-                                    $"{ident} needs to implement IEnumerable to be used in range expression");
-                            var children = allChildren[rangeData.ChildrenIdx];
-                            // Cast, not OfType: OfType would silently drop null items
-                            foreach (var rangeObj in rangeItems.Cast<object>().Reverse())
-                            {
-                                for (var i = children.Count - 1; i >= 0; i--)
+                                var rangeState = rangeStack.Peek();
+                                if (rangeState.Enumerator.MoveNext())
                                 {
-                                    stack.Push((children[i], rangeObj));
+                                    var item = rangeState.Enumerator.Current;
+                                    stack.Push((new Node(-1, -1, NodeKind.RangeNext), null));
+                                    var children = rangeState.Children;
+                                    for (var i = children.Length - 1; i >= 0; i--)
+                                    {
+                                        stack.Push((children[i], item));
+                                    }
+                                }
+                                else
+                                {
+                                    rangeStack.Pop();
+                                    (rangeState.Enumerator as IDisposable)?.Dispose();
                                 }
                             }
-                        }
-                        break;
-                    case NodeKind.Block:
-                        {
-                            var blockData = allBlocks[node.DataIdx];
-                            var ident = allIdents[blockData.DataIdentIdx];
-                            var dataAccessor = GetDataAccessorFunction(data, ident);
-                            var dataVariable = dataAccessor.Invoke(data);
-                            var children = allChildren[blockData.ChildrenIdx];
-                            for (var i = children.Count - 1; i >= 0; i--)
+                            continue;
+                        case NodeKind.Comment:
+                            continue;
+                        case NodeKind.Expression:
                             {
-                                stack.Push((children[i], dataVariable));
+                                var ident = state.AllIdents[node.DataIdx];
+                                var accessor = GetDataAccessorFunction(data, ident, currentTemplate);
+                                var value = InvokeAccessor(accessor, data, currentTemplate, ident.RawPath);
+                                WriteValue(ref output, value);
                             }
-                        }
-                        break;
-                    case NodeKind.Template:
-                        {
-                            var templateData = allTemplateCalls[node.DataIdx];
-                            // Like Go, {{template "x"}} without a pipeline passes null
-                            object dataVariable = null;
-                            if (templateData.IdentIdx >= 0)
+                            break;
+                        case NodeKind.FuncExpression:
                             {
-                                var ident = allIdents[templateData.IdentIdx];
-                                var dataAccessor = GetDataAccessorFunction(data, ident);
-                                dataVariable = dataAccessor.Invoke(data);
+                                var value = EvaluateFuncCall(state, node.DataIdx, data, currentTemplate);
+                                WriteValue(ref output, value);
                             }
-                            var childrenIdx = FindTemplateChildrenIdx(templateData.Name);
-                            var children = allChildren[childrenIdx];
-                            for (var i = children.Count - 1; i >= 0; i--)
+                            break;
+                        case NodeKind.Html:
                             {
-                                stack.Push((children[i], dataVariable));
+                                output.Write(state.AllHtml[node.DataIdx]);
                             }
-                        }
-                        break;
-                    default:
-                        break;
+                            break;
+                        case NodeKind.If:
+                            {
+                                var ifData = state.AllIfs[node.DataIdx];
+                                var ifVariable = EvaluateExpr(state, ifData.Expr, data, currentTemplate);
+                                var children = IsTrue(ifVariable)
+                                    ? state.AllChildren[ifData.ChildrenIdxTrue]
+                                    : state.AllChildren[ifData.ChildrenIdxFalse];
+                                for (var i = children.Length - 1; i >= 0; i--)
+                                {
+                                    stack.Push((children[i], data));
+                                }
+                            }
+                            break;
+                        case NodeKind.With:
+                            {
+                                var withData = state.AllWiths[node.DataIdx];
+                                object withVariable = null;
+                                if (withData.Expr.IsFuncCall)
+                                {
+                                    withVariable = EvaluateFuncCall(state, withData.Expr.Index, data, currentTemplate);
+                                }
+                                else
+                                {
+                                    var ident = state.AllIdents[withData.Expr.Index];
+                                    if (TryGetDataAccessorFunction(data, ident, out var withAccessor))
+                                    {
+                                        withVariable = InvokeAccessor(withAccessor, data, currentTemplate, ident.RawPath);
+                                    }
+                                }
+                                var hasData = IsTrue(withVariable);
+                                var children = hasData
+                                    ? state.AllChildren[withData.ChildrenIdxTrue]
+                                    : state.AllChildren[withData.ChildrenIdxFalse];
+                                for (var i = children.Length - 1; i >= 0; i--)
+                                {
+                                    stack.Push((children[i], hasData ? withVariable : data));
+                                }
+                            }
+                            break;
+                        case NodeKind.Range:
+                            {
+                                var rangeData = state.AllRanges[node.DataIdx];
+                                var rangeVariable = EvaluateExpr(state, rangeData.Expr, data, currentTemplate);
+                                // null ranges over nothing
+                                if (rangeVariable == null) break;
+                                if (!(rangeVariable is IEnumerable rangeItems))
+                                {
+                                    var exprName = GetExprDisplayName(state, rangeData.Expr);
+                                    throw new TemplateExecutionException(
+                                        $"'{exprName}' needs to implement IEnumerable to be used in range expression.",
+                                        currentTemplate,
+                                        exprName);
+                                }
+
+                                var children = state.AllChildren[rangeData.ChildrenIdx];
+                                var enumerator = rangeItems.GetEnumerator();
+                                var hasFirst = false;
+                                try
+                                {
+                                    hasFirst = enumerator.MoveNext();
+                                }
+                                catch
+                                {
+                                    (enumerator as IDisposable)?.Dispose();
+                                    throw;
+                                }
+
+                                if (hasFirst)
+                                {
+                                    if (rangeStack == null)
+                                        rangeStack = new Stack<RangeState>(4);
+                                    rangeStack.Push(new RangeState(enumerator, children));
+                                    stack.Push((new Node(-1, -1, NodeKind.RangeNext), null));
+                                    var firstItem = enumerator.Current;
+                                    for (var i = children.Length - 1; i >= 0; i--)
+                                    {
+                                        stack.Push((children[i], firstItem));
+                                    }
+                                }
+                                else
+                                {
+                                    (enumerator as IDisposable)?.Dispose();
+                                }
+                            }
+                            break;
+                        case NodeKind.Block:
+                            {
+                                var blockData = state.AllBlocks[node.DataIdx];
+                                var dataVariable = EvaluateExpr(state, blockData.DataExpr, data, currentTemplate);
+                                var childrenIdx = FindTemplateChildrenIdx(state, blockData.Name);
+                                var children = state.AllChildren[childrenIdx];
+                                callDepth++;
+                                if (callDepth > maxExecutionDepth)
+                                    throw new TemplateExecutionException(
+                                        $"Maximum template execution depth ({maxExecutionDepth}) exceeded while executing '{blockData.Name}'.",
+                                        blockData.Name);
+                                stack.Push((new Node(-1, -1, NodeKind.Return), currentTemplate));
+                                currentTemplate = blockData.Name;
+                                for (var i = children.Length - 1; i >= 0; i--)
+                                {
+                                    stack.Push((children[i], dataVariable));
+                                }
+                            }
+                            break;
+                        case NodeKind.Template:
+                            {
+                                var templateData = state.AllTemplateCalls[node.DataIdx];
+                                // Like Go, {{template "x"}} without a pipeline passes null
+                                object dataVariable = null;
+                                if (templateData.Expr.HasValue)
+                                {
+                                    dataVariable = EvaluateExpr(state, templateData.Expr, data, currentTemplate);
+                                }
+                                var childrenIdx = FindTemplateChildrenIdx(state, templateData.Name);
+                                var children = state.AllChildren[childrenIdx];
+                                callDepth++;
+                                if (callDepth > maxExecutionDepth)
+                                    throw new TemplateExecutionException(
+                                        $"Maximum template execution depth ({maxExecutionDepth}) exceeded while executing '{templateData.Name}'.",
+                                        templateData.Name);
+                                stack.Push((new Node(-1, -1, NodeKind.Return), currentTemplate));
+                                currentTemplate = templateData.Name;
+                                for (var i = children.Length - 1; i >= 0; i--)
+                                {
+                                    stack.Push((children[i], dataVariable));
+                                }
+                            }
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            }
+            finally
+            {
+                if (rangeStack != null)
+                {
+                    while (rangeStack.Count > 0)
+                    {
+                        (rangeStack.Pop().Enumerator as IDisposable)?.Dispose();
+                    }
                 }
             }
         }
 
-        internal int FindTemplateChildrenIdx(string name)
+        private void WriteValue<TOutput>(ref TOutput output, object value)
+            where TOutput : struct, ITemplateOutput
         {
-            var idx = allRoots.FindIndex(x => x.Name == name);
-            if (idx > -1) return allRoots[idx].ChildrenIdx;
-            idx = allDefines.FindIndex(x => x.Name == name);
-            if (idx > -1) return allDefines[idx].ChildrenIdx;
-            idx = allBlocks.FindIndex(x => x.Name == name);
-            if (idx > -1) return allBlocks[idx].ChildrenIdx;
-            throw new ArgumentException($"Template '{name}' was not found");
+            if (value == null) return;
+            if (value is RawHtml raw)
+            {
+                if (!string.IsNullOrEmpty(raw.Value))
+                    output.Write(raw.Value);
+            }
+            else
+            {
+                var text = value is IFormattable formattable
+                    ? formattable.ToString(null, formatProvider)
+                    : value.ToString();
+                if (!string.IsNullOrEmpty(text))
+                {
+                    if (autoEscapeHtml)
+                        AppendHtmlEncoded(ref output, text);
+                    else
+                        output.Write(text);
+                }
+            }
+        }
+
+        private object EvaluateExpr(CompiledState state, ExprRef expr, object data, string currentTemplate)
+        {
+            if (expr.IsFuncCall)
+                return EvaluateFuncCall(state, expr.Index, data, currentTemplate);
+
+            var ident = state.AllIdents[expr.Index];
+            var accessor = GetDataAccessorFunction(data, ident, currentTemplate);
+            return InvokeAccessor(accessor, data, currentTemplate, ident.RawPath);
+        }
+
+        private static string GetExprDisplayName(CompiledState state, ExprRef expr)
+        {
+            return expr.IsFuncCall
+                ? state.AllFuncCalls[expr.Index].FuncName
+                : state.AllIdents[expr.Index].RawPath;
+        }
+
+        private object EvaluateFuncCall(CompiledState state, int funcCallIdx, object data, string currentTemplate)
+        {
+            var call = state.AllFuncCalls[funcCallIdx];
+            var invoker = funcs[call.FuncName];
+
+            object[] evalArgs;
+            if (call.Args.Length == 0)
+            {
+                evalArgs = Array.Empty<object>();
+            }
+            else
+            {
+                evalArgs = new object[call.Args.Length];
+                for (var i = 0; i < call.Args.Length; i++)
+                {
+                    var arg = call.Args[i];
+                    if (arg.IsPath)
+                    {
+                        var ident = state.AllIdents[arg.PathIdx];
+                        var accessor = GetDataAccessorFunction(data, ident, currentTemplate);
+                        evalArgs[i] = InvokeAccessor(accessor, data, currentTemplate, ident.RawPath);
+                    }
+                    else
+                    {
+                        evalArgs[i] = arg.Literal;
+                    }
+                }
+            }
+
+            try
+            {
+                return invoker(evalArgs);
+            }
+            catch (TemplateExecutionException ex) when (ex.TemplateName == null)
+            {
+                throw new TemplateExecutionException(ex.Message, currentTemplate, ex.Expression ?? call.FuncName, ex.InnerException);
+            }
+            catch (TemplateExecutionException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                throw new TemplateExecutionException(
+                    $"Error executing function '{call.FuncName}': {ex.Message}",
+                    currentTemplate,
+                    call.FuncName,
+                    ex);
+            }
+        }
+
+        private static object InvokeAccessor(Func<object, object> accessor, object data, string templateName, string expression)
+        {
+            try
+            {
+                return accessor.Invoke(data);
+            }
+            catch (TemplateExecutionException ex) when (ex.TemplateName == null)
+            {
+                throw new TemplateExecutionException(ex.Message, templateName, ex.Expression ?? expression, ex.InnerException);
+            }
+        }
+
+        private static void AppendHtmlEncoded<TOutput>(ref TOutput output, string text)
+            where TOutput : struct, ITemplateOutput
+        {
+            var lastIndex = 0;
+            for (var i = 0; i < text.Length; i++)
+            {
+                string encoded;
+                switch (text[i])
+                {
+                    case '&': encoded = "&amp;"; break;
+                    case '<': encoded = "&lt;"; break;
+                    case '>': encoded = "&gt;"; break;
+                    case '"': encoded = "&quot;"; break;
+                    case '\'': encoded = "&#39;"; break;
+                    default: continue;
+                }
+                if (i > lastIndex)
+                    output.Write(text.AsSpan(lastIndex, i - lastIndex));
+                output.Write(encoded);
+                lastIndex = i + 1;
+            }
+            if (lastIndex == 0)
+                output.Write(text);
+            else if (lastIndex < text.Length)
+                output.Write(text.AsSpan(lastIndex, text.Length - lastIndex));
+        }
+
+        private static int FindTemplateChildrenIdx(CompiledState state, string name)
+        {
+            if (state.TemplateLookup.TryGetValue(name, out var childrenIdx))
+                return childrenIdx;
+            throw new TemplateExecutionException($"Template '{name}' was not found.", templateName: name);
         }
 
         /// <summary>
@@ -712,6 +1307,7 @@ namespace GosharpTemplate
                 case bool b: return b;
                 case null: return false;
                 case string s: return s.Length > 0;
+                case RawHtml raw: return !string.IsNullOrEmpty(raw.Value);
                 case int i: return i != 0;
                 case long l: return l != 0;
                 case double d: return d != 0;
@@ -736,245 +1332,515 @@ namespace GosharpTemplate
             }
         }
 
-        /// <summary>
-        /// Compile a lambda function to access a member of a object.
-        /// Ex: var customer = new { Name = "John", Address = new { Town = "Oslo" }}
-        ///     var accessor = GenerateGetterLamda(customer, ".Address.Town")
-        ///     Console.WriteLine(accessor.Invoke(customer))  => 'Oslo'
-        /// </summary>
-        private static Func<object, object> CreateAccessorFunc(object data, string path)
+        private object ResolveDynamic(object current, AccessPath remainingPath, bool allowMissing)
+        {
+            if (current == null)
+                return null;
+            if (allowMissing)
+            {
+                return TryGetDataAccessorFunction(current, remainingPath, out var accessor)
+                    ? accessor.Invoke(current)
+                    : null;
+            }
+            var strictAccessor = GetDataAccessorFunction(current, remainingPath, null);
+            return strictAccessor.Invoke(current);
+        }
+
+        private static object TryGetDictValue<TValue>(IDictionary<string, TValue> dict, string key)
+        {
+            return dict.TryGetValue(key, out var value) ? (object)value : null;
+        }
+
+        private static object TryGetReadOnlyDictValue<TValue>(IReadOnlyDictionary<string, TValue> dict, string key)
+        {
+            return dict.TryGetValue(key, out var value) ? (object)value : null;
+        }
+
+        private static object TryGetNonGenericDictValue(IDictionary dict, string key)
+        {
+            return dict.Contains(key) ? dict[key] : null;
+        }
+
+        private static T GetArrayElement<T>(T[] array, int index, string path)
+        {
+            if ((uint)index >= (uint)array.Length)
+                throw new TemplateExecutionException(
+                    $"Index {index} is out of range (length {array.Length}) while evaluating '{path}'.",
+                    expression: path);
+            return array[index];
+        }
+
+        private static T GetReadOnlyListElement<T>(IReadOnlyList<T> list, int index, string path)
+        {
+            if ((uint)index >= (uint)list.Count)
+                throw new TemplateExecutionException(
+                    $"Index {index} is out of range (count {list.Count}) while evaluating '{path}'.",
+                    expression: path);
+            return list[index];
+        }
+
+        private static T GetListElement<T>(IList<T> list, int index, string path)
+        {
+            if ((uint)index >= (uint)list.Count)
+                throw new TemplateExecutionException(
+                    $"Index {index} is out of range (count {list.Count}) while evaluating '{path}'.",
+                    expression: path);
+            return list[index];
+        }
+
+        private static object GetNonGenericListElement(IList list, int index, string path)
+        {
+            if ((uint)index >= (uint)list.Count)
+                throw new TemplateExecutionException(
+                    $"Index {index} is out of range (count {list.Count}) while evaluating '{path}'.",
+                    expression: path);
+            return list[index];
+        }
+
+        private static T ThrowIndexOutOfRange<T>(int index, string path, Exception inner)
+        {
+            throw new TemplateExecutionException(
+                $"Index {index} is out of range while evaluating '{path}'.",
+                expression: path,
+                innerException: inner);
+        }
+
+        private static bool TryGetGenericInterfaceArgument(Type type, Type genericInterfaceDef, out Type typeArg)
+        {
+            if (type.IsInterface && type.IsGenericType && type.GetGenericTypeDefinition() == genericInterfaceDef)
+            {
+                typeArg = type.GetGenericArguments()[0];
+                return true;
+            }
+            foreach (var iface in type.GetInterfaces())
+            {
+                if (iface.IsGenericType && iface.GetGenericTypeDefinition() == genericInterfaceDef)
+                {
+                    typeArg = iface.GetGenericArguments()[0];
+                    return true;
+                }
+            }
+            typeArg = null;
+            return false;
+        }
+
+        private static bool TryGetStringDictionaryValueType(Type type, Type genericDictDef, out Type valueType)
+        {
+            if (type.IsInterface && type.IsGenericType && type.GetGenericTypeDefinition() == genericDictDef)
+            {
+                var args = type.GetGenericArguments();
+                if (args[0] == typeof(string))
+                {
+                    valueType = args[1];
+                    return true;
+                }
+            }
+            foreach (var iface in type.GetInterfaces())
+            {
+                if (iface.IsGenericType && iface.GetGenericTypeDefinition() == genericDictDef)
+                {
+                    var args = iface.GetGenericArguments();
+                    if (args[0] == typeof(string))
+                    {
+                        valueType = args[1];
+                        return true;
+                    }
+                }
+            }
+            valueType = null;
+            return false;
+        }
+
+        private static bool TryBindMember(Expression instance, string memberName, string fullPath, out Expression result, out string error)
+        {
+            var type = instance.Type;
+
+            if (TryGetStringDictionaryValueType(type, typeof(IDictionary<,>), out var dictValType))
+            {
+                var method = TryGetDictValueMethod.MakeGenericMethod(dictValType);
+                result = Expression.Call(method, instance, Expression.Constant(memberName));
+                error = null;
+                return true;
+            }
+
+            if (TryGetStringDictionaryValueType(type, typeof(IReadOnlyDictionary<,>), out var roDictValType))
+            {
+                var method = TryGetReadOnlyDictValueMethod.MakeGenericMethod(roDictValType);
+                result = Expression.Call(method, instance, Expression.Constant(memberName));
+                error = null;
+                return true;
+            }
+
+            if (typeof(IDictionary).IsAssignableFrom(type))
+            {
+                result = Expression.Call(TryGetNonGenericDictValueMethod, instance, Expression.Constant(memberName));
+                error = null;
+                return true;
+            }
+
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+            for (var t = type; t != null; t = t.BaseType)
+            {
+                var prop = t.GetProperty(memberName, flags);
+                if (prop != null && prop.CanRead && prop.GetIndexParameters().Length == 0)
+                {
+                    result = Expression.Property(instance, prop);
+                    error = null;
+                    return true;
+                }
+                var field = t.GetField(memberName, flags);
+                if (field != null)
+                {
+                    result = Expression.Field(instance, field);
+                    error = null;
+                    return true;
+                }
+            }
+
+            if (type.IsInterface)
+            {
+                foreach (var iface in type.GetInterfaces())
+                {
+                    var prop = iface.GetProperty(memberName, flags);
+                    if (prop != null && prop.CanRead && prop.GetIndexParameters().Length == 0)
+                    {
+                        result = Expression.Property(instance, prop);
+                        error = null;
+                        return true;
+                    }
+                }
+            }
+
+            result = null;
+            error = $"Member '{memberName}' was not found on type '{type.Name}' while evaluating '{fullPath}'.";
+            return false;
+        }
+
+        private static PropertyInfo FindIntIndexer(Type type)
+        {
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+            for (var t = type; t != null; t = t.BaseType)
+            {
+                foreach (var prop in t.GetProperties(flags))
+                {
+                    if (!prop.CanRead) continue;
+                    var indexParams = prop.GetIndexParameters();
+                    if (indexParams.Length == 1 && indexParams[0].ParameterType == typeof(int))
+                        return prop;
+                }
+            }
+            if (type.IsInterface)
+            {
+                foreach (var iface in type.GetInterfaces())
+                {
+                    foreach (var prop in iface.GetProperties(flags))
+                    {
+                        if (!prop.CanRead) continue;
+                        var indexParams = prop.GetIndexParameters();
+                        if (indexParams.Length == 1 && indexParams[0].ParameterType == typeof(int))
+                            return prop;
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static bool TryBindIndex(Expression instance, int index, string fullPath, out Expression result, out string error)
+        {
+            var type = instance.Type;
+
+            if (type.IsArray && type.GetArrayRank() == 1)
+            {
+                var method = GetArrayElementMethod.MakeGenericMethod(type.GetElementType());
+                result = Expression.Call(method, instance, Expression.Constant(index), Expression.Constant(fullPath));
+                error = null;
+                return true;
+            }
+
+            if (TryGetGenericInterfaceArgument(type, typeof(IReadOnlyList<>), out var roElemType))
+            {
+                var method = GetReadOnlyListElementMethod.MakeGenericMethod(roElemType);
+                result = Expression.Call(method, instance, Expression.Constant(index), Expression.Constant(fullPath));
+                error = null;
+                return true;
+            }
+
+            if (TryGetGenericInterfaceArgument(type, typeof(IList<>), out var listElemType))
+            {
+                var method = GetListElementMethod.MakeGenericMethod(listElemType);
+                result = Expression.Call(method, instance, Expression.Constant(index), Expression.Constant(fullPath));
+                error = null;
+                return true;
+            }
+
+            if (typeof(IList).IsAssignableFrom(type))
+            {
+                result = Expression.Call(GetNonGenericListElementMethod, instance, Expression.Constant(index), Expression.Constant(fullPath));
+                error = null;
+                return true;
+            }
+
+            var indexerProp = FindIntIndexer(type);
+            if (indexerProp != null)
+            {
+                var indexAccess = Expression.Property(instance, indexerProp, Expression.Constant(index));
+                var argOutOfRangeEx = Expression.Parameter(typeof(ArgumentOutOfRangeException), "ex");
+                var idxOutOfRangeEx = Expression.Parameter(typeof(IndexOutOfRangeException), "ex");
+                var throwMethod = ThrowIndexOutOfRangeMethod.MakeGenericMethod(indexerProp.PropertyType);
+                result = Expression.TryCatch(
+                    indexAccess,
+                    Expression.Catch(argOutOfRangeEx, Expression.Call(throwMethod, Expression.Constant(index), Expression.Constant(fullPath), argOutOfRangeEx)),
+                    Expression.Catch(idxOutOfRangeEx, Expression.Call(throwMethod, Expression.Constant(index), Expression.Constant(fullPath), idxOutOfRangeEx)));
+                error = null;
+                return true;
+            }
+
+            result = null;
+            error = $"Type '{type.Name}' does not support integer indexing while evaluating '{fullPath}'.";
+            return false;
+        }
+
+        private bool TryCreateAccessorFunc(Type rootType, AccessPath path, bool allowMissing, out Func<object, object> accessor, out string error)
         {
             var objParameterExpr = Expression.Parameter(typeof(object), "instance");
-            var instanceExpr = Expression.Convert(objParameterExpr, data.GetType());
+            var returnTarget = Expression.Label(typeof(object));
+            var variables = new List<ParameterExpression>();
+            var body = new List<Expression>();
 
-            Expression current = instanceExpr;
+            Expression current = Expression.Convert(objParameterExpr, rootType);
 
-            foreach (var propertyName in path.Split('.'))
+            void AddNullGuard()
             {
-                if (string.IsNullOrEmpty(propertyName)) continue;
-                var openBracket = propertyName.LastIndexOf('[');
-                var closingBracket = propertyName.LastIndexOf(']');
-
-                // Check and perform array access
-                if (openBracket > 0 && closingBracket > 0)
+                var underlying = Nullable.GetUnderlyingType(current.Type);
+                if (underlying != null)
                 {
-                    var propertyNameStr  = propertyName.Substring(0, openBracket);
-                    var indexString = propertyName.Substring(openBracket + 1, closingBracket - openBracket - 1);
-                    if (!int.TryParse(indexString, out var index))
-                        throw new ArgumentException($"'{indexString}' is not a valid index in '{path}'");
-                    current = Expression.PropertyOrField(current, propertyNameStr);
-                    current = Expression.ArrayIndex(current, Expression.Constant(index));
+                    var temp = Expression.Variable(current.Type);
+                    variables.Add(temp);
+                    body.Add(Expression.Assign(temp, current));
+                    body.Add(Expression.IfThen(
+                        Expression.Not(Expression.Property(temp, "HasValue")),
+                        Expression.Return(returnTarget, Expression.Constant(null, typeof(object)))));
+                    current = Expression.Property(temp, "Value");
                 }
-                // Normal case
-                else 
-                { 
-                    current = Expression.PropertyOrField(current, propertyName);
+                else if (!current.Type.IsValueType)
+                {
+                    var temp = Expression.Variable(current.Type);
+                    variables.Add(temp);
+                    body.Add(Expression.Assign(temp, current));
+                    body.Add(Expression.IfThen(
+                        Expression.ReferenceEqual(temp, Expression.Constant(null, current.Type)),
+                        Expression.Return(returnTarget, Expression.Constant(null, typeof(object)))));
+                    current = temp;
                 }
             }
 
-            current = Expression.Convert(current, typeof(object));
-            return Expression.Lambda<Func<object, object>>(current, objParameterExpr).Compile();
+            var segments = path.Segments;
+            for (var i = 0; i < segments.Length; i++)
+            {
+                if (i > 0)
+                {
+                    AddNullGuard();
+                }
+
+                if (current.Type == typeof(object))
+                {
+                    var remaining = path.Slice(i);
+                    current = Expression.Call(
+                        Expression.Constant(this),
+                        ResolveDynamicMethod,
+                        current,
+                        Expression.Constant(remaining),
+                        Expression.Constant(allowMissing));
+                    break;
+                }
+
+                var seg = segments[i];
+                if (seg.IsIndex)
+                {
+                    if (!TryBindIndex(current, seg.Index, path.RawPath, out current, out error))
+                    {
+                        accessor = null;
+                        return false;
+                    }
+                }
+                else
+                {
+                    if (!TryBindMember(current, seg.MemberName, path.RawPath, out current, out error))
+                    {
+                        accessor = null;
+                        return false;
+                    }
+                }
+            }
+
+            body.Add(Expression.Label(returnTarget, Expression.Convert(current, typeof(object))));
+            var block = Expression.Block(variables, body);
+            accessor = Expression.Lambda<Func<object, object>>(block, objParameterExpr).Compile();
+            error = null;
+            return true;
         }
 
-        internal bool TryGetDataAccessorFunction(object data, string path, out Func<object, object> accessor)
+        internal bool TryGetDataAccessorFunction(object data, AccessPath path, out Func<object, object> accessor)
         {
-            accessor = null;
-            try {
-                accessor = GetDataAccessorFunction(data,path);
+            if (path.IsRoot)
+            {
+                accessor = IdentityAccessor;
                 return true;
-            } catch {
-                return false;
-            }
-        }
-
-        internal Func<object, object> GetDataAccessorFunction(object data, string path)
-        {
-            if (data is null && path == ".")
-            { 
-                return (x) => null;
             }
             if (data is null)
-                throw new ArgumentException($"can't evaluate '{path}', data is null");
+            {
+                accessor = null;
+                return false;
+            }
 
-            // Check if accessor function exists
-            var typ = data.GetType();
-            if (accessors.TryGetValue((typ, path), out Func<object, object> x)) 
-                return x;
+            var key = (data.GetType(), path.RawPath, true);
+            if (accessors.TryGetValue(key, out var cached))
+            {
+                accessor = cached;
+                return cached != null;
+            }
 
-            // else create accessor function
-            var accessor = CreateAccessorFunc(data, path);
-            // and store it; on a race the other thread's equivalent func wins
-            return accessors.GetOrAdd((typ, path), accessor);
+            TryCreateAccessorFunc(key.Item1, path, allowMissing: true, out var created, out _);
+            // Cache null as well so missing properties in {{with}} never throw or re-reflect
+            var stored = accessors.GetOrAdd(key, created);
+            accessor = stored;
+            return stored != null;
         }
 
-        // Big ugly print method for debugging
-        private string PrintNode(Node node, int level)
+        internal Func<object, object> GetDataAccessorFunction(object data, AccessPath path, string templateName)
         {
-            var sb = new StringBuilder();
-            sb.Append(new string('\t', level));
-            sb.AppendLine("Node {");
-            sb.Append(new string('\t', level));
-            sb.Append("\tType");
-            switch (node.Kind)
+            if (path.IsRoot)
             {
-                case NodeKind.Root:
-                    {
-                        sb.AppendLine("\tRoot");
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine("\tChildren [");
-                        foreach (var child in allChildren[allRoots[node.DataIdx].ChildrenIdx])
-                        {
-                            sb.AppendLine(PrintNode(child, level + 2));
-                        }
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine("\t]");
-                    }
-                    break;
-                case NodeKind.End:
-                    {
-                        sb.AppendLine("\tEnd");
-                    }
-                    break;
-                case NodeKind.Else:
-                    {
-                        sb.AppendLine("\tElse");
-                    }
-                    break;
-                case NodeKind.Html:
-                    {
-                        sb.AppendLine("\tHtml");
-                        sb.AppendLine("```");
-                        sb.AppendLine(lexer.GetText(tokens[node.TokenIdx]));
-                        sb.AppendLine("```");
-                    }
-                    break;
-                case NodeKind.Ident:
-                    {
-                        sb.AppendLine("\tIdent");
-                    }
-                    break;
-                case NodeKind.Define:
-                    {
-                        sb.AppendLine("\tDefine");
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine($"\tName\t{allDefines[node.DataIdx].Name}");
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine("\tChildren [");
-                        var childrenIdx = allDefines[node.DataIdx].ChildrenIdx;
-                        foreach (var child in allChildren[childrenIdx])
-                        {
-                            sb.AppendLine(PrintNode(child, level + 2));
-                        }
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine("\t]");
-                    }
-                    break;
-                case NodeKind.Block:
-                    {
-                        var blockData = allBlocks[node.DataIdx];
-                        sb.AppendLine("\tBlock");
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine($"\tName\t{blockData.Name}");
-                        sb.Append(new string('\t', level));
-                        sb.Append($"\tDataIdent\t");
-                        if (blockData.DataIdentIdx > -1)
-                        {
-                            sb.AppendJoin("", allIdents[blockData.DataIdentIdx]);
-                        }
-                        else
-                        {
-                            sb.Append("null");
-                        }
-                        sb.AppendLine();
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine("\tChildren [");
-                        var childrenIdx = blockData.ChildrenIdx;
-                        foreach (var child in allChildren[childrenIdx])
-                        {
-                            sb.AppendLine(PrintNode(child, level + 2));
-                        }
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine("\t]");
-                    }
-                    break;
-                case NodeKind.Template:
-                    {
-                        var templateData = allTemplateCalls[node.DataIdx];
-                        sb.AppendLine("\tTemplate");
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine($"\tName\t{templateData.Name}");
-                        sb.Append(new string('\t', level));
-                        sb.Append($"\tDataIdent\t");
-                        if (templateData.IdentIdx > -1)
-                        {
-                            sb.AppendJoin("", allIdents[templateData.IdentIdx]);
-                        }
-                        else
-                        {
-                            sb.Append("null");
-                        }
-                        sb.AppendLine();
-                    }
-                    break;
-                case NodeKind.Range:
-                    {
-                        var rangeData = allRanges[node.DataIdx];
-                        sb.AppendLine("\t\tRange");
-                        sb.Append(new string('\t', level));
-                        sb.Append($"\tDataIdent\t");
-                        sb.AppendJoin("", allIdents[rangeData.IdentIdx]);
-                        sb.AppendLine();
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine("\tChildren [");
-                        foreach (var child in allChildren[rangeData.ChildrenIdx])
-                        {
-                            sb.AppendLine(PrintNode(child, level + 2));
-                        }
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine("\t]");
-                    }
-                    break;
-                case NodeKind.If:
-                    {
-                        var ifData = allIfs[node.DataIdx];
-                        sb.AppendLine("\tIf");
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine("\tChildren if true [");
-                        foreach (var child in allChildren[ifData.ChildrenIdxTrue])
-                        {
-                            sb.AppendLine(PrintNode(child, level + 2));
-                        }
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine("\t]");
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine("\tChildren if false [");
-                        foreach (var child in allChildren[ifData.ChildrenIdxFalse])
-                        {
-                            sb.AppendLine(PrintNode(child, level + 2));
-                        }
-                        sb.Append(new string('\t', level));
-                        sb.AppendLine("\t]");
-                    }
-                    break;
-                case NodeKind.Expression:
-                    {
-                        sb.AppendLine("\t\tExpression");
-                        sb.Append(new string('\t', level));
-                        sb.Append($"\tDataIdent\t");
-                        sb.AppendJoin("", allIdents[node.DataIdx]);
-                        sb.AppendLine();
-                    }
-                    break;
-                case NodeKind.Error:
-                    sb.AppendLine("\tError");
-                    break;
+                return IdentityAccessor;
             }
-            sb.Append(new string('\t', level));
-            sb.AppendLine("}");
-            return sb.ToString();
+            if (data is null)
+            {
+                throw new TemplateExecutionException(
+                    $"Cannot evaluate '{path.RawPath}': data is null.",
+                    templateName,
+                    path.RawPath);
+            }
+
+            var key = (data.GetType(), path.RawPath, false);
+            if (accessors.TryGetValue(key, out var cached) && cached != null)
+            {
+                return cached;
+            }
+
+            if (!TryCreateAccessorFunc(key.Item1, path, allowMissing: false, out var accessor, out var error))
+            {
+                throw new TemplateExecutionException(error, templateName, path.RawPath);
+            }
+
+            return accessors.GetOrAdd(key, accessor);
         }
     }
 
+    internal sealed class CompiledState
+    {
+        internal readonly IfData[] AllIfs;
+        internal readonly AccessPath[] AllIdents;
+        internal readonly Node[][] AllChildren;
+        internal readonly TemplateData[] AllTemplateCalls;
+        internal readonly RangeData[] AllRanges;
+        internal readonly WithData[] AllWiths;
+        internal readonly BlockData[] AllBlocks;
+        internal readonly string[] AllHtml;
+        internal readonly FuncCallData[] AllFuncCalls;
+        internal readonly Dictionary<string, int> TemplateLookup;
+
+        internal CompiledState(
+            IfData[] allIfs,
+            AccessPath[] allIdents,
+            Node[][] allChildren,
+            TemplateData[] allTemplateCalls,
+            RangeData[] allRanges,
+            WithData[] allWiths,
+            BlockData[] allBlocks,
+            string[] allHtml,
+            FuncCallData[] allFuncCalls,
+            Dictionary<string, int> templateLookup)
+        {
+            AllIfs = allIfs;
+            AllIdents = allIdents;
+            AllChildren = allChildren;
+            AllTemplateCalls = allTemplateCalls;
+            AllRanges = allRanges;
+            AllWiths = allWiths;
+            AllBlocks = allBlocks;
+            AllHtml = allHtml;
+            AllFuncCalls = allFuncCalls;
+            TemplateLookup = templateLookup;
+        }
+    }
+
+    internal readonly struct RangeState
+    {
+        internal readonly IEnumerator Enumerator;
+        internal readonly Node[] Children;
+
+        internal RangeState(IEnumerator enumerator, Node[] children)
+        {
+            Enumerator = enumerator;
+            Children = children;
+        }
+    }
+
+    internal readonly struct PathSegment
+    {
+        internal readonly string MemberName;
+        internal readonly int Index;
+
+        internal bool IsIndex => MemberName == null;
+
+        private PathSegment(string memberName, int index)
+        {
+            MemberName = memberName;
+            Index = index;
+        }
+
+        internal static PathSegment ForMember(string memberName) => new PathSegment(memberName, -1);
+
+        internal static PathSegment ForIndex(int index) => new PathSegment(null, index);
+    }
+
+    internal readonly struct AccessPath
+    {
+        internal static readonly AccessPath Root = new AccessPath(".", Array.Empty<PathSegment>());
+
+        internal readonly string RawPath;
+        internal readonly PathSegment[] Segments;
+
+        internal bool IsRoot => Segments.Length == 0;
+
+        internal AccessPath(string rawPath, PathSegment[] segments)
+        {
+            RawPath = rawPath;
+            Segments = segments;
+        }
+
+        internal AccessPath Slice(int startIndex)
+        {
+            if (startIndex >= Segments.Length)
+                return Root;
+            var remaining = new PathSegment[Segments.Length - startIndex];
+            Array.Copy(Segments, startIndex, remaining, 0, remaining.Length);
+            var sb = new StringBuilder();
+            for (var i = 0; i < remaining.Length; i++)
+            {
+                if (remaining[i].IsIndex)
+                {
+                    if (i == 0) sb.Append('.');
+                    sb.Append('[').Append(remaining[i].Index).Append(']');
+                }
+                else
+                {
+                    sb.Append('.').Append(remaining[i].MemberName);
+                }
+            }
+            return new AccessPath(sb.ToString(), remaining);
+        }
+    }
 
     internal enum NodeKind
     {
@@ -988,10 +1854,107 @@ namespace GosharpTemplate
         With,
         Template,
         Range,
+        RangeNext,
         If,
         Expression,
+        FuncExpression,
         Comment,
+        Return,
         Error
+    }
+
+    internal readonly struct ExprRef
+    {
+        internal readonly int Index;
+        internal readonly bool IsFuncCall;
+
+        internal bool HasValue => Index >= 0;
+
+        internal static ExprRef None => new ExprRef(-1, false);
+
+        private ExprRef(int index, bool isFuncCall)
+        {
+            Index = index;
+            IsFuncCall = isFuncCall;
+        }
+
+        internal static ExprRef ForPath(int identIdx) => new ExprRef(identIdx, false);
+
+        internal static ExprRef ForFuncCall(int funcCallIdx) => new ExprRef(funcCallIdx, true);
+    }
+
+    internal readonly struct FuncArg
+    {
+        internal readonly int PathIdx;
+        internal readonly object Literal;
+
+        internal bool IsPath => PathIdx >= 0;
+
+        private FuncArg(int pathIdx, object literal)
+        {
+            PathIdx = pathIdx;
+            Literal = literal;
+        }
+
+        internal static FuncArg ForPath(int pathIdx) => new FuncArg(pathIdx, null);
+
+        internal static FuncArg ForLiteral(object value) => new FuncArg(-1, value);
+    }
+
+    internal readonly struct FuncCallData
+    {
+        internal readonly string FuncName;
+        internal readonly FuncArg[] Args;
+
+        internal FuncCallData(string funcName, FuncArg[] args)
+        {
+            FuncName = funcName;
+            Args = args;
+        }
+    }
+
+    internal readonly struct ParserSnapshot
+    {
+        internal readonly int RootsCount;
+        internal readonly int IfsCount;
+        internal readonly int IdentsCount;
+        internal readonly int DefinesCount;
+        internal readonly int ChildrenCount;
+        internal readonly int TemplateCallsCount;
+        internal readonly int RangesCount;
+        internal readonly int WithsCount;
+        internal readonly int BlocksCount;
+        internal readonly int HtmlCount;
+        internal readonly int FuncCallsCount;
+        internal readonly Dictionary<string, int> TemplateLookup;
+
+        internal ParserSnapshot(
+            int rootsCount,
+            int ifsCount,
+            int identsCount,
+            int definesCount,
+            int childrenCount,
+            int templateCallsCount,
+            int rangesCount,
+            int withsCount,
+            int blocksCount,
+            int htmlCount,
+            int funcCallsCount,
+            Dictionary<string, int> templateLookup)
+        {
+            RootsCount = rootsCount;
+            IfsCount = ifsCount;
+            IdentsCount = identsCount;
+            DefinesCount = definesCount;
+            ChildrenCount = childrenCount;
+            TemplateCallsCount = templateCallsCount;
+            RangesCount = rangesCount;
+            WithsCount = withsCount;
+            BlocksCount = blocksCount;
+            HtmlCount = htmlCount;
+            FuncCallsCount = funcCallsCount;
+            TemplateLookup = templateLookup;
+        }
     }
 
     internal struct Node
@@ -1035,13 +1998,13 @@ namespace GosharpTemplate
     internal struct BlockData
     {
         internal string Name;
-        internal int DataIdentIdx;
+        internal ExprRef DataExpr;
         internal int ChildrenIdx;
 
-        public BlockData(string name, int dataIdentIdx, int childrenIdx)
+        public BlockData(string name, ExprRef dataExpr, int childrenIdx)
         {
             Name = name;
-            DataIdentIdx = dataIdentIdx;
+            DataExpr = dataExpr;
             ChildrenIdx = childrenIdx;
         }
     }
@@ -1049,34 +2012,33 @@ namespace GosharpTemplate
     internal struct TemplateData
     {
         internal string Name;
-        internal int IdentIdx;
+        internal ExprRef Expr;
     }
 
     internal struct WithData
     {
-        internal int IdentIdx;
+        internal ExprRef Expr;
         internal int ChildrenIdxTrue;
         internal int ChildrenIdxFalse;
     }
 
     internal struct RangeData
     {
-        internal int IdentIdx;
+        internal ExprRef Expr;
         internal int ChildrenIdx;
     }
 
     internal struct IfData
     {
-        internal int IdentIdx;
+        internal ExprRef Expr;
         internal int ChildrenIdxTrue;
         internal int ChildrenIdxFalse;
 
-        public IfData(int identIdx, int childrenIdxTrue, int childrenIdxFalse)
+        public IfData(ExprRef expr, int childrenIdxTrue, int childrenIdxFalse)
         {
-            IdentIdx = identIdx;
+            Expr = expr;
             ChildrenIdxTrue = childrenIdxTrue;
             ChildrenIdxFalse = childrenIdxFalse;
         }
-
     }
 }
