@@ -4,9 +4,9 @@ A lightweight, fast, dependency-free Go-style templating library for C# — offe
 
 It is NOT a goal to implement every feature in Go's `text/template` / `html/template`. Views/templates should stay simple and readable.
 
-![Example 1](https://raw.githubusercontent.com/simonl91/GosharpTemplates/refs/heads/main/img/usage_example.png)
+![Example 1](https://raw.githubusercontent.com/simonl91/GosharpTemplate/refs/heads/main/img/usage_example.png)
 
-![Result 1](https://raw.githubusercontent.com/simonl91/GosharpTemplates/refs/heads/main/img/usage_example_result.png)
+![Result 1](https://raw.githubusercontent.com/simonl91/GosharpTemplate/refs/heads/main/img/usage_example_result.png)
 
 ## Supported Features
 - **`{{-` / `-}}`** ASCII whitespace trimming (preserves `&nbsp;` / `\u00A0`)
